@@ -1,14 +1,10 @@
 import streamlit as st
 import joblib
-import pandas as pd
 import numpy as np
 import warnings
 import base64
 import os
-import random
-from collections import Counter
-from PIL import Image
-import io
+from collections import deque
 
 # إخفاء جميع التحذيرات
 warnings.filterwarnings('ignore')
@@ -16,7 +12,6 @@ warnings.filterwarnings('ignore')
 # =========================
 # PAGE CONFIG
 # =========================
-# Try to load logo for favicon
 def get_favicon():
     logo_paths = [
         "logo.png", "assets/logo.png", "images/logo.png", "static/logo.png"
@@ -103,7 +98,7 @@ def get_logo_base64():
     return None
 
 # =========================
-# MINIMAL UI - TEAL & BLACK THEME (NO BLACK BOX AROUND LOGO)
+# MINIMAL UI - TEAL & BLACK THEME
 # =========================
 st.markdown("""
 <style>
@@ -112,7 +107,7 @@ st.markdown("""
     visibility: hidden;
 }
 
-/* Main container - removed background from container to show logo clearly */
+/* Main container */
 .block-container {
     max-width: 650px;
     margin: auto;
@@ -124,14 +119,14 @@ st.markdown("""
     border: 1px solid rgba(100, 195, 191, 0.2);
 }
 
-/* Header container - no background */
+/* Header container */
 .header-container {
     text-align: center;
     margin-bottom: 20px;
     background: transparent;
 }
 
-/* Logo image - LARGER, no background, no box */
+/* Logo image */
 .logo-img {
     width: 180px;
     height: auto;
@@ -175,7 +170,7 @@ st.markdown("""
     margin: 2rem 0;
 }
 
-/* Answer buttons - Default state */
+/* Answer buttons */
 .stButton button {
     background: linear-gradient(135deg, #64c3bf, #4aa8a4);
     color: white;
@@ -193,7 +188,6 @@ st.markdown("""
     min-height: 65px;
 }
 
-/* Answer buttons - Hover state */
 .stButton button:hover {
     transform: translateY(-2px);
     box-shadow: 0 8px 25px rgba(100, 195, 191, 0.4);
@@ -249,7 +243,6 @@ st.markdown("""
     box-shadow: none;
 }
 
-/* Remove any default image borders */
 img {
     border: none;
     outline: none;
@@ -259,197 +252,69 @@ img {
 """, unsafe_allow_html=True)
 
 # =========================
-# LOAD MODEL
+# LOAD MODEL - SINGLE SOURCE OF TRUTH
 # =========================
 @st.cache_resource
 def load_model():
-    model_data = joblib.load("models/depression_v12_adaptive_ordinal_clinical_20260410_234832.joblib")
-    return model_data
+    """Load the trained V13 model"""
+    from V14 import ClinicalDepressionScreenerV14
+    
+    model_paths = [
+        "models/depression_v14_ordinal_clinical.joblib",
+    ]
+    
+    for model_path in model_paths:
+        if os.path.exists(model_path):
+            try:
+                model = ClinicalDepressionScreenerV14()
+                model.load_model(model_path)
+                return model
+            except Exception as e:
+                continue
+    
+    st.error("Model not found. Please train the model first using: python V13.py")
+    return None
 
-model_data = load_model()
-
-# Extract components from dictionary
-model = model_data["best_model"]
-scaler = model_data["scaler"]
-feature_names = model_data["feature_names"]
-questions_mapping = model_data["questions_mapping"]
-indirect_questions = model_data["indirect_questions"]
-safety_questions = model_data.get("safety_questions", ["Self_Harm_Thoughts"])
-feature_means = model_data.get("feature_means", {})
-class_names = model_data.get("class_names", ["Not Depressed", "Mild", "Severe"])
-answer_options = model_data.get("answer_options", {0: "Never", 1: "Rarely", 2: "Sometimes", 3: "Often", 4: "Always"})
-mode = model_data.get("mode", "clinical")
-
-# =========================
-# SESSION STATE
-# =========================
-if "answers" not in st.session_state:
-    st.session_state.answers = {}
-
-if "asked" not in st.session_state:
-    st.session_state.asked = set()
-
-if "history" not in st.session_state:
-    st.session_state.history = []
-
-if "done" not in st.session_state:
-    st.session_state.done = False
-
-if "safety_triggered" not in st.session_state:
-    st.session_state.safety_triggered = False
-
-if "current_answer" not in st.session_state:
-    st.session_state.current_answer = None
-
-if "current_question" not in st.session_state:
-    st.session_state.current_question = None
+model = load_model()
 
 # =========================
-# FEATURE ENGINEERING
+# SESSION STATE - ALL STATE MANAGED BY UI ONLY
 # =========================
-def engineer_features(df):
-    df = df.copy()
+def init_session_state():
+    """Initialize session state - UI only, no logic duplication"""
+    if "user_data" not in st.session_state:
+        st.session_state.user_data = {}
     
-    anxiety_cols = ['Anxious_On_Edge', 'Unable_Stop_Worrying', 'Trouble_Relaxing',
-                    'Easily_Annoyed', 'Worry_Too_Much', 'Restless_Cannot_Sit', 'Afraid_Something_Awful']
-    available_anxiety = [c for c in anxiety_cols if c in df.columns]
-    if len(available_anxiety) > 0:
-        anxiety_data = df[available_anxiety]
-        df['Anxiety_Mean'] = anxiety_data.mean(axis=1)
-        df['Anxiety_Std'] = anxiety_data.std(axis=1).fillna(0)
-        df['Anxiety_Max'] = anxiety_data.max(axis=1)
+    if "asked_questions" not in st.session_state:
+        st.session_state.asked_questions = set()
     
-    stress_cols = ['Upset_Academic_Issues', 'Unable_Control_Academic', 'Cannot_Cope_Academic_Tasks',
-                   'Academic_Difficulties_Piling', 'Angered_Bad_Performance']
-    available_stress = [c for c in stress_cols if c in df.columns]
-    if len(available_stress) > 0:
-        stress_data = df[available_stress]
-        df['Stress_Mean'] = stress_data.mean(axis=1)
-        df['Stress_Max'] = stress_data.max(axis=1)
+    if "questions_history" not in st.session_state:
+        st.session_state.questions_history = []
     
-    perf_cols = ['Confident_Handle_Problems', 'Things_Going_Your_Way', 
-                 'Control_Irritations', 'Academic_Performance_Top']
-    available_perf = [c for c in perf_cols if c in df.columns]
-    if len(available_perf) > 0:
-        perf_data = df[available_perf]
-        df['Performance_Mean'] = perf_data.mean(axis=1)
+    if "entropy_history" not in st.session_state:
+        st.session_state.entropy_history = deque(maxlen=10)
     
-    if 'Anxiety_Mean' in df.columns and 'Stress_Mean' in df.columns:
-        df['Risk_Index'] = (df['Anxiety_Mean'] + df['Stress_Mean']) / 2
-    elif 'Anxiety_Mean' in df.columns:
-        df['Risk_Index'] = df['Anxiety_Mean']
-    elif 'Stress_Mean' in df.columns:
-        df['Risk_Index'] = df['Stress_Mean']
-    else:
-        df['Risk_Index'] = 0
+    if "assessment_complete" not in st.session_state:
+        st.session_state.assessment_complete = False
     
-    if 'Anxiety_Mean' in df.columns and 'Stress_Mean' in df.columns:
-        df['Anxiety_Stress_Interaction'] = df['Anxiety_Mean'] * df['Stress_Mean']
-    else:
-        df['Anxiety_Stress_Interaction'] = 0
+    if "final_result" not in st.session_state:
+        st.session_state.final_result = None
     
-    if 'Stress_Mean' in df.columns and 'Performance_Mean' in df.columns:
-        df['Stress_Performance_Gap'] = df['Stress_Mean'] - df['Performance_Mean']
-    else:
-        df['Stress_Performance_Gap'] = 0
+    if "current_question" not in st.session_state:
+        st.session_state.current_question = None
     
-    numeric_cols = df.select_dtypes(include=['number']).columns
-    df[numeric_cols] = df[numeric_cols].fillna(0)
-    
-    return df
+    if "current_answer" not in st.session_state:
+        st.session_state.current_answer = None
 
-def prepare_features_for_prediction(user_data):
-    df = pd.DataFrame([user_data])
-    df = engineer_features(df)
-    
-    for f in feature_names:
-        if f not in df.columns:
-            df[f] = feature_means.get(f, 0)
-    
-    df = df[feature_names]
-    X = df.values
-    X_scaled = scaler.transform(X)
-    
-    return X_scaled
-
-def predict_proba(user_data):
-    X_scaled = prepare_features_for_prediction(user_data)
-    return model.predict_proba(X_scaled)[0]
-
-def get_question_domain(question):
-    domains = {
-        'academic_stress': ['Upset_Academic_Issues', 'Unable_Control_Academic', 
-                            'Cannot_Cope_Academic_Tasks', 'Academic_Difficulties_Piling'],
-        'academic_performance': ['Confident_Handle_Problems', 'Things_Going_Your_Way',
-                                  'Control_Irritations', 'Academic_Performance_Top', 'Angered_Bad_Performance'],
-        'anxiety': ['Anxious_On_Edge', 'Unable_Stop_Worrying', 'Trouble_Relaxing',
-                    'Easily_Annoyed', 'Worry_Too_Much', 'Restless_Cannot_Sit', 'Afraid_Something_Awful'],
-        'safety': ['Self_Harm_Thoughts']
-    }
-    for domain, questions in domains.items():
-        if question in questions:
-            return domain
-    return 'other'
-
-def get_next_question():
-    if 'Self_Harm_Thoughts' not in st.session_state.asked and len(st.session_state.answers) >= 3:
-        return 'Self_Harm_Thoughts'
-    
-    candidates = []
-    for q in questions_mapping.keys():
-        if q in st.session_state.asked:
-            continue
-        utility = 1.0
-        domain = get_question_domain(q)
-        domain_asked = sum(1 for a in st.session_state.asked if get_question_domain(a) == domain)
-        utility *= (1 / (1 + domain_asked * 0.3))
-        candidates.append((q, utility))
-    
-    if not candidates:
-        return None
-    
-    candidates.sort(key=lambda x: x[1], reverse=True)
-    top_k = min(3, len(candidates))
-    top_candidates = candidates[:top_k]
-    weights = [max(0.1, u) for _, u in top_candidates]
-    total = sum(weights)
-    probs = [w / total for w in weights]
-    selected_idx = np.random.choice(len(top_candidates), p=probs)
-    
-    return top_candidates[selected_idx][0]
-
-def should_stop():
-    if len(st.session_state.answers) < 5:
-        return False
-    if len(st.session_state.answers) >= 8:
-        return True
-    
-    asked_domains = set(get_question_domain(q) for q in st.session_state.asked)
-    if len(asked_domains) < 2:
-        return False
-    
-    proba = predict_proba(st.session_state.answers)
-    entropy = -np.sum(proba * np.log2(proba + 1e-10))
-    max_entropy = np.log2(len(proba))
-    normalized_entropy = entropy / max_entropy if max_entropy > 0 else 0
-    confidence = np.max(proba)
-    
-    return normalized_entropy < 0.3 and confidence > 0.85
-
-def check_safety():
-    self_harm = st.session_state.answers.get('Self_Harm_Thoughts', 0)
-    if self_harm >= 3:
-        return True, self_harm
-    return False, None
+init_session_state()
 
 # =========================
-# DISPLAY HEADER WITH LARGE LOGO (NO BLACK BOX)
+# DISPLAY HEADER
 # =========================
 def display_header():
     logo_base64 = get_logo_base64()
     
     if logo_base64:
-        # With logo - LARGER size (180px)
         st.markdown(
             f"""
             <div class="header-container">
@@ -461,7 +326,6 @@ def display_header():
             unsafe_allow_html=True
         )
     else:
-        # Without logo (text only)
         st.markdown(
             f"""
             <div class="header-container">
@@ -472,87 +336,117 @@ def display_header():
             unsafe_allow_html=True
         )
 
-# Display header at the beginning
 display_header()
 
 # =========================
-# MAIN FLOW
+# CHECK IF MODEL IS LOADED
 # =========================
-if st.session_state.done:
-    # Final prediction
-    proba = predict_proba(st.session_state.answers)
-    pred_idx = np.argmax(proba)
-    confidence = np.max(proba)
-    prediction = class_names[pred_idx]
+if model is None:
+    st.error("Model not loaded. Please ensure the model file exists.")
+    st.stop()
+
+# =========================
+# MAIN FLOW - UI ONLY, ALL LOGIC IN MODEL
+# =========================
+if st.session_state.assessment_complete:
+    # Display final result
+    result = st.session_state.final_result
     
-    recommendations = {
-        "Not Depressed": "Your mental state appears healthy. Maintain good habits and regular self-care.",
-        "Mild": "Mild symptoms detected. Consider self-care, stress management, and monitoring.",
-        "Severe": "Severe depression indicators. Professional consultation is strongly recommended."
-    }
-    
-    # Display result in elegant card
     st.markdown(
         f"""
         <div class="result-card">
-            <h2 style="color:#64c3bf; font-size:1.8rem; margin-bottom:10px;">{prediction}</h2>
+            <h2 style="color:#64c3bf; font-size:1.8rem; margin-bottom:10px;">{result['diagnosis']}</h2>
             <p style="color:#FFFFFF; font-size:15px; line-height:1.5;">
-                {recommendations.get(prediction, "Please consult a professional.")}
+                Confidence: {result['confidence']:.1%}<br>
+                Entropy: {result['entropy']:.3f}
             </p>
         </div>
         """,
         unsafe_allow_html=True
     )
     
-    # Safety alert if needed
-    safety_triggered, safety_score = check_safety()
-    if safety_triggered:
+    # Display recommendations based on diagnosis
+    diagnosis = result['diagnosis']
+    if 'Severe' in diagnosis:
         st.markdown(
-            f"""
+            """
             <div class="safety-alert">
-                <p style="color:#64c3bf; margin:0;">Please reach out to a mental health professional for support.</p>
+                <p style="color:#64c3bf; margin:0;">SEVERE depression indicators. Professional consultation is strongly recommended.</p>
             </div>
             """,
             unsafe_allow_html=True
         )
+    elif 'Mild' in diagnosis:
+        st.markdown(
+            """
+            <div class="safety-alert">
+                <p style="color:#64c3bf; margin:0;">Mild symptoms detected. Consider self-care, stress management, and monitoring.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    elif 'Uncertain' in diagnosis:
+        st.markdown(
+            """
+            <div class="safety-alert">
+                <p style="color:#64c3bf; margin:0;">Uncertain prediction. Please consider consulting a professional.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    else:
+        st.markdown(
+            """
+            <div class="safety-alert">
+                <p style="color:#64c3bf; margin:0;">Your mental state appears healthy. Maintain good habits and regular self-care.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    
+    # Display probabilities
+    st.markdown("### Probabilities")
+    for label, prob in result['probabilities'][:3]:
+        if prob > 0.01:
+            st.progress(prob, text=f"{label}: {prob:.1%}")
     
     # Restart button
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("<div class='restart-button'>", unsafe_allow_html=True)
         if st.button("Start Over", use_container_width=True):
-            st.session_state.answers = {}
-            st.session_state.asked = set()
-            st.session_state.history = []
-            st.session_state.done = False
-            st.session_state.safety_triggered = False
-            st.session_state.current_answer = None
-            st.session_state.current_question = None
+            # Clear all session state
+            for key in list(st.session_state.keys()):
+                del st.session_state[key]
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
 
 else:
-    if should_stop():
-        st.session_state.done = True
-        st.rerun()
-    
-    # Lock the current question
+    # Check if we need to run a step
     if st.session_state.current_question is None:
-        next_q = get_next_question()
-        if next_q is None:
-            st.session_state.done = True
+        # Run one step using the model
+        step_result = model.run_step(
+            st.session_state.user_data,
+            st.session_state.asked_questions,
+            st.session_state.questions_history,
+            st.session_state.entropy_history
+        )
+        
+        if step_result['status'] == 'complete':
+            st.session_state.assessment_complete = True
+            st.session_state.final_result = step_result['result']
             st.rerun()
-        st.session_state.current_question = next_q
+        else:
+            st.session_state.current_question = step_result['next_question']
     
-    # Use the locked question
-    next_q = st.session_state.current_question
-    q_text = questions_mapping.get(next_q, next_q)
+    # Display current question
+    current_q = st.session_state.current_question
+    q_text = model.questions_mapping.get(current_q, current_q)
     
-    # Display question
     st.markdown(f'<div class="question">{q_text}</div>', unsafe_allow_html=True)
     
     # Safety warning for sensitive questions
-    if next_q in safety_questions:
+    if current_q in model.safety_questions:
         st.markdown("<div class='warning-text'>This question helps us ensure your safety.</div>", unsafe_allow_html=True)
     
     # Answer buttons
@@ -560,20 +454,7 @@ else:
     cols = st.columns(5)
     
     for i, col in enumerate(cols):
-        button_key = f"{next_q}_{i}"
-        is_selected = (st.session_state.current_answer == i)
-        
-        if is_selected:
-            st.markdown("""
-            <style>
-            div[data-testid="column"]:nth-child({}) button {{
-                background: linear-gradient(135deg, #a8e0dd, #7dd4d0) !important;
-                transform: scale(1.02);
-            }}
-            </style>
-            """.format(i+1), unsafe_allow_html=True)
-        
-        if col.button(labels[i], key=button_key, use_container_width=True):
+        if col.button(labels[i], key=f"{current_q}_{i}", use_container_width=True):
             st.session_state.current_answer = i
             st.rerun()
     
@@ -587,15 +468,35 @@ else:
             if st.session_state.current_answer is None:
                 st.warning("Please select an answer")
             else:
-                # Save answer with the locked question
-                st.session_state.answers[next_q] = st.session_state.current_answer
-                st.session_state.asked.add(next_q)
-                st.session_state.history.append({
-                    'q': next_q, 
-                    'a': st.session_state.current_answer
+                # Update state using model
+                st.session_state.user_data = model.update_state(
+                    st.session_state.user_data,
+                    current_q,
+                    st.session_state.current_answer
+                )
+                st.session_state.asked_questions.add(current_q)
+                st.session_state.questions_history.append({
+                    'q': current_q,
+                    'a': st.session_state.current_answer,
+                    'a_text': model.answer_options.get(st.session_state.current_answer, "Unknown")
                 })
+                
+                # Check safety
+                risk, factors = model.check_safety(st.session_state.user_data)
+                if risk >= 3:
+                    # Crisis detected - force completion
+                    result = model.get_prediction(st.session_state.user_data)
+                    st.session_state.assessment_complete = True
+                    st.session_state.final_result = result
+                    st.rerun()
+                
                 # Reset for next question
                 st.session_state.current_answer = None
                 st.session_state.current_question = None
                 st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
+    
+    # Show progress (questions answered)
+    questions_count = len(st.session_state.questions_history)
+    if questions_count > 0:
+        st.caption(f"Questions answered: {questions_count}")

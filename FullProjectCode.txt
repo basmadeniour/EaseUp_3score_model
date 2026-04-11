@@ -1,0 +1,1895 @@
+﻿--- FILE: api.py ---
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from typing import Dict, List, Optional, Any
+import joblib
+import pandas as pd
+import numpy as np
+import uuid
+from collections import deque
+import logging
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+app = FastAPI(
+    title="Clinical Depression Screener API",
+    description="Adaptive clinical depression screening with uncertainty-driven question selection",
+    version="13.0"
+)
+
+# Add CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# =========================
+# Data Models
+# =========================
+
+class AssessmentState:
+    """Store assessment state between API calls"""
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.user_data: Dict[str, float] = {}
+        self.asked_questions: List[str] = []
+        self.questions_history: List[Dict] = []
+        self.entropy_history: deque = deque(maxlen=10)
+        self.assessment_complete: bool = False
+        self.final_result: Optional[Dict] = None
+
+
+class UserInput(BaseModel):
+    """Input for direct prediction - matches V13 features"""
+    Anxious_On_Edge: float = Field(0, ge=0, le=4)
+    Unable_Stop_Worrying: float = Field(0, ge=0, le=4)
+    Trouble_Relaxing: float = Field(0, ge=0, le=4)
+    Easily_Annoyed: float = Field(0, ge=0, le=4)
+    Worry_Too_Much: float = Field(0, ge=0, le=4)
+    Restless_Cannot_Sit: float = Field(0, ge=0, le=4)
+    Afraid_Something_Awful: float = Field(0, ge=0, le=4)
+    Upset_Academic_Issues: float = Field(0, ge=0, le=4)
+    Unable_Control_Academic: float = Field(0, ge=0, le=4)
+    Cannot_Cope_Academic_Tasks: float = Field(0, ge=0, le=4)
+    Confident_Handle_Problems: float = Field(0, ge=0, le=4)
+    Things_Going_Your_Way: float = Field(0, ge=0, le=4)
+    Control_Irritations: float = Field(0, ge=0, le=4)
+    Academic_Performance_Top: float = Field(0, ge=0, le=4)
+    Angered_Bad_Performance: float = Field(0, ge=0, le=4)
+    Academic_Difficulties_Piling: float = Field(0, ge=0, le=4)
+    Nervous_Academic_Pressure: float = Field(0, ge=0, le=4)
+    Self_Harm_Thoughts: float = Field(0, ge=0, le=4)
+
+
+class AnswerRequest(BaseModel):
+    """Request model for submitting an answer"""
+    session_id: str
+    question: str
+    answer: int = Field(..., ge=0, le=4)
+
+
+class StartResponse(BaseModel):
+    """Response model for starting assessment"""
+    session_id: str
+    status: str
+    question: Optional[str] = None
+    question_text: Optional[str] = None
+    answer_options: Optional[Dict[int, str]] = None
+
+
+class NextQuestionResponse(BaseModel):
+    """Response model for next question"""
+    status: str
+    question: Optional[str] = None
+    question_text: Optional[str] = None
+    answer_options: Optional[Dict[int, str]] = None
+    result: Optional[Dict[str, Any]] = None
+
+
+class PredictionResponse(BaseModel):
+    """Response model for prediction"""
+    prediction: str
+    probabilities: List[float]
+    confidence: float
+    entropy: float
+    uncertain: bool
+
+
+# =========================
+# Load Model - Single Source of Truth
+# =========================
+
+print("=" * 80)
+print("LOADING CLINICAL DEPRESSION SCREENER V13")
+print("=" * 80)
+
+# Import model class
+import sys
+import os
+sys.path.append(os.path.dirname(__file__))
+
+# Try to import from different possible file names
+ModelClass = None
+for module_name in ['V14', 'ClinicalDepressionScreenerV14', 'model_v14_production']:
+    try:
+        module = __import__(module_name)
+        if hasattr(module, 'ClinicalDepressionScreenerV14'):
+            ModelClass = getattr(module, 'ClinicalDepressionScreenerV14')
+            print(f"Imported from {module_name}.py")
+            break
+    except ImportError:
+        continue
+
+if ModelClass is None:
+    raise ImportError("Could not find ClinicalDepressionScreenerV14 class")
+
+# Load the trained model
+model = None
+model_paths = [
+    "models/depression_v14_ordinal_clinical.joblib",
+]
+
+for model_path in model_paths:
+    if os.path.exists(model_path):
+        try:
+            model = ModelClass()
+            model.load_model(model_path)
+            print(f"Model loaded successfully from {model_path}")
+            print(f"Model version: {model.model_metadata.get('version', 'unknown')}")
+            print(f"Features: {len(model.feature_names)}")
+            print(f"Classes: {model.class_names}")
+            break
+        except Exception as e:
+            print(f"Error loading from {model_path}: {e}")
+            continue
+
+if model is None:
+    print("WARNING: No model found. API will run in fallback mode.")
+    print("Please train the model first using: python V12.py")
+
+
+# =========================
+# Session Management
+# =========================
+
+active_sessions: Dict[str, AssessmentState] = {}
+
+
+@app.on_event("shutdown")
+def shutdown_event():
+    """Clean up on server shutdown"""
+    logger.info("Shutting down API server...")
+    active_sessions.clear()
+
+
+# =========================
+# NO duplicate feature engineering - ALL handled by model
+# =========================
+
+def prepare_user_data_for_model(user_dict: Dict[str, float]) -> Dict[str, float]:
+    """
+    Prepare user data for model prediction.
+    Model handles all feature engineering internally.
+    """
+    # Just pass the data as-is - model will handle feature engineering
+    return user_dict
+
+
+# =========================
+# Endpoints
+# =========================
+
+@app.get("/")
+def home():
+    """Health check endpoint"""
+    return {
+        "message": "Clinical Depression Screener API V13.0",
+        "status": "running",
+        "model_loaded": model is not None,
+        "model_info": model.model_metadata if model else None
+    }
+
+
+@app.get("/start", response_model=StartResponse)
+def start_assessment():
+    """Start a new adaptive assessment session"""
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded. Please train the model first.")
+    
+    # Create new session
+    session_id = str(uuid.uuid4())
+    state = AssessmentState(session_id)
+    active_sessions[session_id] = state
+    
+    logger.info(f"New session started: {session_id}")
+    
+    # Get first question
+    step_result = model.run_step(
+        state.user_data,
+        set(state.asked_questions),
+        state.questions_history,
+        state.entropy_history
+    )
+    
+    if step_result['status'] == 'complete':
+        state.assessment_complete = True
+        state.final_result = step_result['result']
+        return StartResponse(
+            session_id=session_id,
+            status='complete'
+        )
+    else:
+        return StartResponse(
+            session_id=session_id,
+            status='continue',
+            question=step_result['next_question'],
+            question_text=step_result['question_text'],
+            answer_options=step_result['answer_options']
+        )
+
+
+@app.post("/answer", response_model=NextQuestionResponse)
+def submit_answer(request: AnswerRequest):
+    """Submit an answer and get the next question"""
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    
+    if request.session_id not in active_sessions:
+        raise HTTPException(status_code=404, detail="Session not found")
+    
+    state = active_sessions[request.session_id]
+    
+    if state.assessment_complete:
+        raise HTTPException(status_code=400, detail="Assessment already completed")
+    
+    logger.info(f"Session {request.session_id}: Answer {request.answer} for {request.question}")
+    
+    # Update state with answer - model handles everything
+    state.user_data = model.update_state(state.user_data, request.question, request.answer)
+    state.asked_questions.append(request.question)
+    state.questions_history.append({
+        'q': request.question,
+        'a': request.answer,
+        'a_text': model.answer_options.get(request.answer, "Unknown")
+    })
+    
+    # Check safety
+    risk, factors = model.check_safety(state.user_data)
+    if risk >= 3:
+        logger.warning(f"Session {request.session_id}: CRISIS detected - risk level {risk}")
+        result = model.get_prediction(state.user_data)
+        state.assessment_complete = True
+        state.final_result = result
+        del active_sessions[request.session_id]
+        
+        return NextQuestionResponse(
+            status='complete',
+            result=result
+        )
+    
+    # Run next step
+    step_result = model.run_step(
+        state.user_data,
+        set(state.asked_questions),
+        state.questions_history,
+        state.entropy_history
+    )
+    
+    if step_result['status'] == 'complete':
+        state.assessment_complete = True
+        state.final_result = step_result['result']
+        del active_sessions[request.session_id]
+        
+        return NextQuestionResponse(
+            status='complete',
+            result=step_result['result']
+        )
+    else:
+        return NextQuestionResponse(
+            status='continue',
+            question=step_result['next_question'],
+            question_text=step_result['question_text'],
+            answer_options=step_result['answer_options']
+        )
+
+
+@app.post("/predict", response_model=PredictionResponse)
+def predict_direct(data: UserInput):
+    """
+    Direct prediction without adaptive questioning.
+    Model handles ALL feature engineering internally.
+    """
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    
+    try:
+        # Convert to dict - model handles feature engineering
+        user_dict = data.dict()
+        
+        # Get prediction from model
+        result = model.get_prediction(user_dict)
+        
+        # Extract probabilities in correct order
+        proba = [0.0, 0.0, 0.0]
+        for label, prob in result['probabilities']:
+            if label == "Not Depressed":
+                proba[0] = prob
+            elif label == "Mild":
+                proba[1] = prob
+            elif label == "Severe":
+                proba[2] = prob
+        
+        return PredictionResponse(
+            prediction=result['diagnosis'],
+            probabilities=proba,
+            confidence=result['confidence'],
+            entropy=result['entropy'],
+            uncertain=result['uncertain']
+        )
+        
+    except Exception as e:
+        logger.error(f"Prediction error: {e}")
+        raise HTTPException(status_code=400, detail=f"Prediction error: {str(e)}")
+
+
+@app.get("/session/{session_id}")
+def get_session_state(session_id: str):
+    """Get current session state (for debugging)"""
+    if session_id not in active_sessions:
+        raise HTTPException(status_code=404, detail="Session not found")
+    
+    state = active_sessions[session_id]
+    return {
+        "session_id": session_id,
+        "questions_answered": len(state.asked_questions),
+        "assessment_complete": state.assessment_complete,
+        "asked_questions": state.asked_questions,
+        "entropy_history": list(state.entropy_history)
+    }
+
+
+@app.delete("/session/{session_id}")
+def delete_session(session_id: str):
+    """Delete a session"""
+    if session_id in active_sessions:
+        del active_sessions[session_id]
+        logger.info(f"Session deleted: {session_id}")
+        return {"message": "Session deleted"}
+    raise HTTPException(status_code=404, detail="Session not found")
+
+
+@app.get("/crisis-resources")
+def get_crisis_resources():
+    """Get local crisis resources"""
+    if model:
+        return model.get_local_crisis_resources()
+    else:
+        return {
+            "Egyptian General Secretariat of Mental Health": "08008880700",
+            "Hotline from mobile": "0220816831",
+            "Emergency": "123"
+        }
+
+
+@app.get("/questions")
+def get_all_questions():
+    """Get all available questions"""
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    
+    questions = []
+    for q in model.assessment_questions:
+        questions.append({
+            "id": q,
+            "text": model.questions_mapping.get(q, q),
+            "domain": model.get_question_domain(q),
+            "is_safety": q in model.safety_questions
+        })
+    
+    return {"questions": questions, "total": len(questions)}
+
+
+@app.get("/model-info")
+def get_model_info():
+    """Get model metadata"""
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    
+    return model.model_metadata
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+
+
+
+--- FILE: app.py ---
+import streamlit as st
+import joblib
+import numpy as np
+import warnings
+import base64
+import os
+from collections import deque
+
+# Ø¥Ø®ÙØ§Ø¡ Ø¬Ù…ÙŠØ¹ Ø§Ù„ØªØ­Ø°ÙŠØ±Ø§Øª
+warnings.filterwarnings('ignore')
+
+# =========================
+# PAGE CONFIG
+# =========================
+def get_favicon():
+    logo_paths = [
+        "logo.png", "assets/logo.png", "images/logo.png", "static/logo.png"
+    ]
+    for path in logo_paths:
+        if os.path.exists(path):
+            return path
+    return None
+
+favicon_path = get_favicon()
+if favicon_path:
+    st.set_page_config(
+        page_title="EaseUp | Mental Health Screener",
+        page_icon=favicon_path,
+        layout="centered"
+    )
+else:
+    st.set_page_config(
+        page_title="EaseUp | Mental Health Screener",
+        page_icon="ðŸŒ¿",
+        layout="centered"
+    )
+
+# =========================
+# FUNCTION TO GET BACKGROUND IMAGE
+# =========================
+def get_background_image():
+    possible_paths = [
+        "bg.jpg", "background.jpg", "assets/bg.jpg", "images/bg.jpg",
+        "static/bg.jpg", "bg.png", "background.png", "assets/background.jpg"
+    ]
+    for path in possible_paths:
+        if os.path.exists(path):
+            return path
+    return None
+
+def set_background_image():
+    bg_path = get_background_image()
+    if bg_path:
+        try:
+            with open(bg_path, "rb") as image_file:
+                encoded_string = base64.b64encode(image_file.read()).decode()
+            bg_css = f"""
+            <style>
+            .stApp {{
+                background: linear-gradient(rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0.85)), 
+                            url("data:image/{'png' if bg_path.endswith('.png') else 'jpeg'};base64,{encoded_string}");
+                background-size: cover;
+                background-position: center;
+                background-attachment: fixed;
+            }}
+            </style>
+            """
+            st.markdown(bg_css, unsafe_allow_html=True)
+            return True
+        except Exception as e:
+            pass
+    
+    st.markdown("""
+    <style>
+    .stApp {
+        background: linear-gradient(135deg, #0D0D0D 0%, #1a1a2e 100%);
+    }
+    </style>
+    """, unsafe_allow_html=True)
+    return False
+
+set_background_image()
+
+# =========================
+# FUNCTION TO GET LOGO AS BASE64
+# =========================
+def get_logo_base64():
+    logo_paths = [
+        "logo.png", "assets/logo.png", "images/logo.png", "static/logo.png"
+    ]
+    for path in logo_paths:
+        if os.path.exists(path):
+            try:
+                with open(path, "rb") as image_file:
+                    return base64.b64encode(image_file.read()).decode()
+            except Exception as e:
+                continue
+    return None
+
+# =========================
+# MINIMAL UI - TEAL & BLACK THEME
+# =========================
+st.markdown("""
+<style>
+/* Hide unnecessary Streamlit elements */
+#MainMenu, footer, header {
+    visibility: hidden;
+}
+
+/* Main container */
+.block-container {
+    max-width: 650px;
+    margin: auto;
+    background: rgba(13, 13, 13, 0.92);
+    padding: 2rem;
+    border-radius: 24px;
+    backdrop-filter: blur(12px);
+    box-shadow: 0 0 40px rgba(100, 195, 191, 0.15);
+    border: 1px solid rgba(100, 195, 191, 0.2);
+}
+
+/* Header container */
+.header-container {
+    text-align: center;
+    margin-bottom: 20px;
+    background: transparent;
+}
+
+/* Logo image */
+.logo-img {
+    width: 180px;
+    height: auto;
+    margin-bottom: 15px;
+    transition: transform 0.3s ease;
+    filter: drop-shadow(0 0 10px rgba(100, 195, 191, 0.3));
+    background: transparent;
+}
+
+.logo-img:hover {
+    transform: scale(1.05);
+    filter: drop-shadow(0 0 20px rgba(100, 195, 191, 0.5));
+}
+
+/* Title */
+.main-title {
+    text-align: center;
+    color: #64c3bf !important;
+    font-size: 2.5rem !important;
+    font-weight: 500 !important;
+    margin-bottom: 0.2rem;
+    letter-spacing: 2px;
+}
+
+/* Subtitle */
+.subtitle {
+    text-align: center;
+    color: #64c3bf;
+    font-size: 14px;
+    margin-top: -8px;
+    opacity: 0.8;
+}
+
+/* Question text */
+.question {
+    font-size: 22px;
+    font-weight: 400;
+    text-align: center;
+    color: #FFFFFF;
+    line-height: 1.5;
+    margin: 2rem 0;
+}
+
+/* Answer buttons */
+.stButton button {
+    background: linear-gradient(135deg, #64c3bf, #4aa8a4);
+    color: white;
+    border: none;
+    border-radius: 40px;
+    padding: 14px 8px;
+    font-size: 14px;
+    font-weight: 500;
+    transition: all 0.3s ease;
+    width: 100%;
+    cursor: pointer;
+    white-space: normal;
+    word-wrap: break-word;
+    line-height: 1.3;
+    min-height: 65px;
+}
+
+.stButton button:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 8px 25px rgba(100, 195, 191, 0.4);
+    background: linear-gradient(135deg, #7dd4d0, #64c3bf);
+}
+
+/* Next button */
+.next-button button {
+    background: linear-gradient(135deg, #64c3bf, #4aa8a4);
+    min-height: 50px;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+/* Result card */
+.result-card {
+    background: rgba(100, 195, 191, 0.08);
+    border: 1px solid rgba(100, 195, 191, 0.3);
+    border-radius: 20px;
+    padding: 25px;
+    text-align: center;
+    margin-top: 20px;
+}
+
+/* Safety alert */
+.safety-alert {
+    background: rgba(100, 195, 191, 0.15);
+    border: 1px solid rgba(100, 195, 191, 0.5);
+    padding: 15px;
+    border-radius: 16px;
+    text-align: center;
+    margin-top: 20px;
+}
+
+/* Warning text */
+.warning-text {
+    color: #64c3bf;
+    text-align: center;
+    font-size: 13px;
+    margin-bottom: 20px;
+}
+
+/* Restart button */
+.restart-button button {
+    background: rgba(100, 195, 191, 0.15);
+    border: 1px solid rgba(100, 195, 191, 0.4);
+    min-height: 45px;
+}
+
+.restart-button button:hover {
+    background: rgba(100, 195, 191, 0.3);
+    transform: none;
+    box-shadow: none;
+}
+
+img {
+    border: none;
+    outline: none;
+    background: transparent;
+}
+</style>
+""", unsafe_allow_html=True)
+
+# =========================
+# LOAD MODEL - SINGLE SOURCE OF TRUTH
+# =========================
+@st.cache_resource
+def load_model():
+    """Load the trained V13 model"""
+    from V14 import ClinicalDepressionScreenerV14
+    
+    model_paths = [
+        "models/depression_v14_ordinal_clinical.joblib",
+    ]
+    
+    for model_path in model_paths:
+        if os.path.exists(model_path):
+            try:
+                model = ClinicalDepressionScreenerV14()
+                model.load_model(model_path)
+                return model
+            except Exception as e:
+                continue
+    
+    st.error("Model not found. Please train the model first using: python V13.py")
+    return None
+
+model = load_model()
+
+# =========================
+# SESSION STATE - ALL STATE MANAGED BY UI ONLY
+# =========================
+def init_session_state():
+    """Initialize session state - UI only, no logic duplication"""
+    if "user_data" not in st.session_state:
+        st.session_state.user_data = {}
+    
+    if "asked_questions" not in st.session_state:
+        st.session_state.asked_questions = set()
+    
+    if "questions_history" not in st.session_state:
+        st.session_state.questions_history = []
+    
+    if "entropy_history" not in st.session_state:
+        st.session_state.entropy_history = deque(maxlen=10)
+    
+    if "assessment_complete" not in st.session_state:
+        st.session_state.assessment_complete = False
+    
+    if "final_result" not in st.session_state:
+        st.session_state.final_result = None
+    
+    if "current_question" not in st.session_state:
+        st.session_state.current_question = None
+    
+    if "current_answer" not in st.session_state:
+        st.session_state.current_answer = None
+
+init_session_state()
+
+# =========================
+# DISPLAY HEADER
+# =========================
+def display_header():
+    logo_base64 = get_logo_base64()
+    
+    if logo_base64:
+        st.markdown(
+            f"""
+            <div class="header-container">
+                <img src="data:image/png;base64,{logo_base64}" class="logo-img" style="background: transparent;">
+                <h1 class="main-title">EaseUp</h1>
+                <p class="subtitle">mental health screener</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    else:
+        st.markdown(
+            f"""
+            <div class="header-container">
+                <h1 class="main-title">EaseUp</h1>
+                <p class="subtitle">mental health screener</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+display_header()
+
+# =========================
+# CHECK IF MODEL IS LOADED
+# =========================
+if model is None:
+    st.error("Model not loaded. Please ensure the model file exists.")
+    st.stop()
+
+# =========================
+# MAIN FLOW - UI ONLY, ALL LOGIC IN MODEL
+# =========================
+if st.session_state.assessment_complete:
+    # Display final result
+    result = st.session_state.final_result
+    
+    st.markdown(
+        f"""
+        <div class="result-card">
+            <h2 style="color:#64c3bf; font-size:1.8rem; margin-bottom:10px;">{result['diagnosis']}</h2>
+            <p style="color:#FFFFFF; font-size:15px; line-height:1.5;">
+                Confidence: {result['confidence']:.1%}<br>
+                Entropy: {result['entropy']:.3f}
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+    
+    # Display recommendations based on diagnosis
+    diagnosis = result['diagnosis']
+    if 'Severe' in diagnosis:
+        st.markdown(
+            """
+            <div class="safety-alert">
+                <p style="color:#64c3bf; margin:0;">SEVERE depression indicators. Professional consultation is strongly recommended.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    elif 'Mild' in diagnosis:
+        st.markdown(
+            """
+            <div class="safety-alert">
+                <p style="color:#64c3bf; margin:0;">Mild symptoms detected. Consider self-care, stress management, and monitoring.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    elif 'Uncertain' in diagnosis:
+        st.markdown(
+            """
+            <div class="safety-alert">
+                <p style="color:#64c3bf; margin:0;">Uncertain prediction. Please consider consulting a professional.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    else:
+        st.markdown(
+            """
+            <div class="safety-alert">
+                <p style="color:#64c3bf; margin:0;">Your mental state appears healthy. Maintain good habits and regular self-care.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    
+    # Display probabilities
+    st.markdown("### Probabilities")
+    for label, prob in result['probabilities'][:3]:
+        if prob > 0.01:
+            st.progress(prob, text=f"{label}: {prob:.1%}")
+    
+    # Restart button
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        st.markdown("<div class='restart-button'>", unsafe_allow_html=True)
+        if st.button("Start Over", use_container_width=True):
+            # Clear all session state
+            for key in list(st.session_state.keys()):
+                del st.session_state[key]
+            st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+
+else:
+    # Check if we need to run a step
+    if st.session_state.current_question is None:
+        # Run one step using the model
+        step_result = model.run_step(
+            st.session_state.user_data,
+            st.session_state.asked_questions,
+            st.session_state.questions_history,
+            st.session_state.entropy_history
+        )
+        
+        if step_result['status'] == 'complete':
+            st.session_state.assessment_complete = True
+            st.session_state.final_result = step_result['result']
+            st.rerun()
+        else:
+            st.session_state.current_question = step_result['next_question']
+    
+    # Display current question
+    current_q = st.session_state.current_question
+    q_text = model.questions_mapping.get(current_q, current_q)
+    
+    st.markdown(f'<div class="question">{q_text}</div>', unsafe_allow_html=True)
+    
+    # Safety warning for sensitive questions
+    if current_q in model.safety_questions:
+        st.markdown("<div class='warning-text'>This question helps us ensure your safety.</div>", unsafe_allow_html=True)
+    
+    # Answer buttons
+    labels = ["Never", "Rarely", "Sometimes", "Often", "Always"]
+    cols = st.columns(5)
+    
+    for i, col in enumerate(cols):
+        if col.button(labels[i], key=f"{current_q}_{i}", use_container_width=True):
+            st.session_state.current_answer = i
+            st.rerun()
+    
+    st.markdown("<br>", unsafe_allow_html=True)
+    
+    # Next button
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        st.markdown("<div class='next-button'>", unsafe_allow_html=True)
+        if st.button("Continue", use_container_width=True):
+            if st.session_state.current_answer is None:
+                st.warning("Please select an answer")
+            else:
+                # Update state using model
+                st.session_state.user_data = model.update_state(
+                    st.session_state.user_data,
+                    current_q,
+                    st.session_state.current_answer
+                )
+                st.session_state.asked_questions.add(current_q)
+                st.session_state.questions_history.append({
+                    'q': current_q,
+                    'a': st.session_state.current_answer,
+                    'a_text': model.answer_options.get(st.session_state.current_answer, "Unknown")
+                })
+                
+                # Check safety
+                risk, factors = model.check_safety(st.session_state.user_data)
+                if risk >= 3:
+                    # Crisis detected - force completion
+                    result = model.get_prediction(st.session_state.user_data)
+                    st.session_state.assessment_complete = True
+                    st.session_state.final_result = result
+                    st.rerun()
+                
+                # Reset for next question
+                st.session_state.current_answer = None
+                st.session_state.current_question = None
+                st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+    
+    # Show progress (questions answered)
+    questions_count = len(st.session_state.questions_history)
+    if questions_count > 0:
+        st.caption(f"Questions answered: {questions_count}")
+
+
+--- FILE: V14.py ---
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import f1_score, balanced_accuracy_score, classification_report
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.pipeline import Pipeline
+import lightgbm as lgb
+import catboost as cb
+from imblearn.combine import SMOTETomek
+from imblearn.pipeline import Pipeline as ImbPipeline
+import warnings
+from collections import deque, Counter
+from datetime import datetime
+import os
+import joblib
+import hashlib
+import random
+from typing import Dict, List, Tuple, Optional, Any
+
+warnings.filterwarnings('ignore')
+
+
+class ClinicalDepressionScreenerV14:
+    """
+    Version 14.0 - Production-Ready Clinical Depression Screening
+    Fixed: No data leakage, proper pipeline, correct evaluation
+    """
+    
+    def __init__(self, df=None, use_ordinal=False, enable_shap=False, mode='clinical'):
+        self.df = df.copy() if df is not None else None
+        self.pipeline = None
+        self.feature_names = None
+        self.class_names = None
+        self.label_encoder = LabelEncoder()
+        self.value_distributions = {}
+        self.model_metadata = {}
+        self.training_date = None
+        self.use_ordinal = use_ordinal
+        self.enable_shap = enable_shap
+        self.mode = mode
+        
+        self.answer_options = {
+            0: "Never",
+            1: "Rarely", 
+            2: "Sometimes",
+            3: "Often",
+            4: "Always"
+        }
+        
+        self.answer_values = {
+            "Never": 0,
+            "Rarely": 1,
+            "Sometimes": 2,
+            "Often": 3,
+            "Always": 4
+        }
+        
+        if mode == 'fast':
+            self.min_questions = 3
+            self.required_domains = 1
+            self.entropy_threshold = 0.45
+        else:
+            self.min_questions = 5
+            self.required_domains = 2
+            self.entropy_threshold = 0.35
+        
+        self._prediction_cache = {}
+        self._ig_cache = {}
+        self._max_cache_size = 1000
+        
+        self.severity_map = {
+            'No Depression': 'Not Depressed',
+            'Minimal Depression': 'Mild',
+            'Mild Depression': 'Mild',
+            'Moderate Depression': 'Severe',
+            'Moderately Severe Depression': 'Severe',
+            'Severe Depression': 'Severe'
+        }
+        
+        self.ordinal_map = {
+            'Not Depressed': 0,
+            'Mild': 1,
+            'Severe': 2
+        }
+        
+        self.indirect_questions = [
+            'Upset_Academic_Issues',
+            'Unable_Control_Academic',
+            'Nervous_Academic_Pressure',
+            'Cannot_Cope_Academic_Tasks',
+            'Confident_Handle_Problems',
+            'Things_Going_Your_Way',
+            'Control_Irritations',
+            'Academic_Performance_Top',
+            'Angered_Bad_Performance',
+            'Academic_Difficulties_Piling',
+            'Anxious_On_Edge',
+            'Unable_Stop_Worrying',
+            'Trouble_Relaxing',
+            'Easily_Annoyed',
+            'Worry_Too_Much',
+            'Restless_Cannot_Sit',
+            'Afraid_Something_Awful'
+        ]
+        
+        self.assessment_questions = self.indirect_questions.copy()
+        self.safety_questions = ['Self_Harm_Thoughts']
+        self.high_priority_questions = ['Self_Harm_Thoughts', 'Nervous_Academic_Pressure']
+        
+        self.question_domains = {
+            'academic_stress': [
+                'Upset_Academic_Issues',
+                'Unable_Control_Academic',
+                'Cannot_Cope_Academic_Tasks',
+                'Academic_Difficulties_Piling'
+            ],
+            'academic_performance': [
+                'Confident_Handle_Problems',
+                'Things_Going_Your_Way',
+                'Control_Irritations',
+                'Academic_Performance_Top',
+                'Angered_Bad_Performance'
+            ],
+            'anxiety': [
+                'Anxious_On_Edge',
+                'Unable_Stop_Worrying',
+                'Trouble_Relaxing',
+                'Easily_Annoyed',
+                'Worry_Too_Much',
+                'Restless_Cannot_Sit',
+                'Afraid_Something_Awful'
+            ],
+            'safety': ['Self_Harm_Thoughts']
+        }
+        
+        self.questions_mapping = {
+            'Upset_Academic_Issues': "How often do you feel upset by academic issues?",
+            'Unable_Control_Academic': "How often do you feel unable to control academic affairs?",
+            'Nervous_Academic_Pressure': "How often do you feel nervous due to academic pressure?",
+            'Cannot_Cope_Academic_Tasks': "How often do you feel unable to cope with academic tasks?",
+            'Confident_Handle_Problems': "How often do you feel confident handling problems?",
+            'Things_Going_Your_Way': "How often do things go your way?",
+            'Control_Irritations': "How often can you control irritations?",
+            'Academic_Performance_Top': "How often is your academic performance top?",
+            'Angered_Bad_Performance': "How often do you get angry about low grades?",
+            'Academic_Difficulties_Piling': "How often do academic difficulties pile up?",
+            'Anxious_On_Edge': "How often do you feel anxious or on edge?",
+            'Unable_Stop_Worrying': "How often can't you stop worrying?",
+            'Trouble_Relaxing': "How often do you have trouble relaxing?",
+            'Easily_Annoyed': "How often are you easily annoyed?",
+            'Worry_Too_Much': "How often do you worry too much?",
+            'Restless_Cannot_Sit': "How often do you feel restless and unable to sit still?",
+            'Afraid_Something_Awful': "How often do you feel afraid that something awful might happen?",
+            'Self_Harm_Thoughts': "How often do you have thoughts of self-harm?"
+        }
+        
+        self.recommendations = {
+            "Not Depressed": "Your mental state appears healthy. Maintain good habits.",
+            "Mild": "Mild symptoms detected. Consider self-care and monitoring.",
+            "Severe": "SEVERE depression indicators. Immediate professional consultation strongly recommended.",
+            "Uncertain": "Uncertain prediction. Please consider consulting a professional."
+        }
+    
+    def get_question_domain(self, question: str) -> str:
+        """Get the psychological domain of a question"""
+        for domain, questions in self.question_domains.items():
+            if question in questions:
+                return domain
+        return 'other'
+    
+    def _get_cache_key(self, user_data: Dict) -> str:
+        """Generate deterministic cache key from user data"""
+        clean_data = {}
+        for k, v in sorted(user_data.items()):
+            if isinstance(v, (np.integer, np.floating)):
+                clean_data[k] = float(v) if isinstance(v, np.floating) else int(v)
+            else:
+                clean_data[k] = v
+        return hashlib.md5(str(clean_data).encode()).hexdigest()
+    
+    def engineer_features(self, df):
+        """Feature engineering for depression screening - with proper NaN handling"""
+        df = df.copy()
+        
+        anxiety_cols = [
+            'Anxious_On_Edge', 'Unable_Stop_Worrying', 'Trouble_Relaxing',
+            'Easily_Annoyed', 'Worry_Too_Much', 'Restless_Cannot_Sit', 'Afraid_Something_Awful']
+    
+        available_anxiety = [c for c in anxiety_cols if c in df.columns]
+        if len(available_anxiety) > 0:
+            anxiety_data = df[available_anxiety]
+            df['Anxiety_Mean'] = anxiety_data.mean(axis=1)
+            df['Anxiety_Std'] = anxiety_data.std(axis=1)
+            df['Anxiety_Max'] = anxiety_data.max(axis=1)
+        else:
+            df['Anxiety_Mean'] = np.nan
+            df['Anxiety_Std'] = np.nan
+            df['Anxiety_Max'] = np.nan
+
+        stress_cols = [
+            'Upset_Academic_Issues', 'Unable_Control_Academic', 'Cannot_Cope_Academic_Tasks',
+            'Academic_Difficulties_Piling', 'Angered_Bad_Performance']
+    
+        available_stress = [c for c in stress_cols if c in df.columns]
+        if len(available_stress) > 0:
+            stress_data = df[available_stress]
+            df['Stress_Mean'] = stress_data.mean(axis=1)
+            df['Stress_Max'] = stress_data.max(axis=1)
+        else:
+            df['Stress_Mean'] = np.nan
+            df['Stress_Max'] = np.nan
+
+        perf_cols = ['Confident_Handle_Problems', 'Things_Going_Your_Way', 
+                     'Control_Irritations', 'Academic_Performance_Top']
+    
+        available_perf = [c for c in perf_cols if c in df.columns]
+        if len(available_perf) > 0:
+            perf_data = df[available_perf]
+            df['Performance_Mean'] = perf_data.mean(axis=1)
+        else:
+            df['Performance_Mean'] = np.nan
+
+        if 'Anxiety_Mean' in df.columns and 'Stress_Mean' in df.columns:
+            df['Risk_Index'] = (df['Anxiety_Mean'].fillna(0) + df['Stress_Mean'].fillna(0)) / 2
+        else:
+            df['Risk_Index'] = 0
+    
+        df['Anxiety_Stress_Interaction'] = df['Anxiety_Mean'].fillna(0) * df['Stress_Mean'].fillna(0)
+        df['Stress_Performance_Gap'] = df['Stress_Mean'].fillna(0) - df['Performance_Mean'].fillna(0)
+    
+        # Fill NaN with median instead of 0 for better statistical properties
+        for col in df.select_dtypes(include=['number']).columns:
+            df[col] = df[col].fillna(df[col].median())
+    
+        return df
+    
+    def prepare_data(self):
+        """Prepare data for training"""
+        df = self.df.copy()
+        all_question_cols = self.indirect_questions + self.safety_questions
+        for col in all_question_cols:
+            if col in df.columns:
+                df[col] = df[col].astype(float)
+        
+        df = self.engineer_features(df)
+        
+        features = []
+        for feat in self.indirect_questions:
+            if feat in df.columns:
+                features.append(feat)
+        
+        advanced_features = [
+            'Anxiety_Mean', 'Anxiety_Std', 'Anxiety_Max',
+            'Stress_Mean', 'Stress_Max', 'Performance_Mean',
+            'Risk_Index', 'Anxiety_Stress_Interaction', 'Stress_Performance_Gap'
+        ]
+        
+        for feat in advanced_features:
+            if feat in df.columns:
+                features.append(feat)
+        
+        print(f"Total features: {len(features)}")
+        
+        X = df[features].copy()
+        
+        if 'Depression Label' in df.columns:
+            y = df['Depression Label'].copy()
+        elif 'Depression_Label' in df.columns:
+            y = df['Depression_Label'].copy()
+        else:
+            raise KeyError("Could not find depression label column")
+        
+        y = y.map(self.severity_map)
+        
+        if self.use_ordinal:
+            y = y.map(self.ordinal_map)
+            self.class_names = ['Not Depressed', 'Mild', 'Severe']
+        else:
+            self.class_names = sorted(y.unique())
+        
+        print(f"Target distribution: {Counter(y)}")
+        
+        self.feature_names = X.columns.tolist()
+        self.X_train_original = X.copy()
+        self.feature_means = X.mean().to_dict()
+        self.feature_medians = X.median().to_dict()
+        self.feature_modes = X.mode().iloc[0].to_dict()
+        
+        return X, y
+    
+    def train(self, test_size=0.2, random_state=42):
+        """Train the ensemble model with proper pipeline (no data leakage)"""
+        X, y = self.prepare_data()
+        if len(np.unique(y)) < 2:
+            print("ERROR: Target has only one unique value!")
+            return self
+    
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=random_state, stratify=y)
+    
+        print(f"\nTrain: {len(X_train)}, Test: {len(X_test)}")
+
+        if not self.use_ordinal:
+            y_train_enc = self.label_encoder.fit_transform(y_train)
+            y_test_enc = self.label_encoder.transform(y_test)
+            n_classes = len(self.label_encoder.classes_)
+        else:
+            y_train_enc = y_train.values if hasattr(y_train, 'values') else y_train
+            y_test_enc = y_test.values if hasattr(y_test, 'values') else y_test
+            n_classes = 3
+
+        print("\nTraining models with proper pipeline (Scaler -> SMOTE)...")
+        
+        # Create individual pipelines with correct order: Scale first, then SMOTE
+        models = {}
+        
+        print("\nTraining LightGBM...")
+        try:
+            lgb_pipeline = ImbPipeline([
+                ('scaler', StandardScaler()),
+                ('smote_tomek', SMOTETomek(random_state=random_state)),
+                ('lgb', lgb.LGBMClassifier(
+                    objective='multiclass', num_class=n_classes,
+                    n_estimators=300, learning_rate=0.05, max_depth=6,
+                    random_state=random_state, verbose=-1))
+            ])
+            lgb_pipeline.fit(X_train, y_train_enc)
+            models['lgb'] = lgb_pipeline
+            print("LightGBM completed")
+        except Exception as e:
+            print(f"LightGBM failed: {e}")
+    
+        print("\nTraining Random Forest...")
+        try:
+            rf_pipeline = ImbPipeline([
+                ('scaler', StandardScaler()),
+                ('smote_tomek', SMOTETomek(random_state=random_state)),
+                ('rf', RandomForestClassifier(
+                    n_estimators=300, max_depth=8, random_state=random_state, n_jobs=-1))
+            ])
+            rf_pipeline.fit(X_train, y_train_enc)
+            models['rf'] = rf_pipeline
+            print("Random Forest completed")
+        except Exception as e:
+            print(f"Random Forest failed: {e}")
+    
+        print("\nTraining CatBoost...")
+        try:
+            cb_pipeline = ImbPipeline([
+                ('scaler', StandardScaler()),
+                ('smote_tomek', SMOTETomek(random_state=random_state)),
+                ('cb', cb.CatBoostClassifier(
+                    iterations=300, depth=6, learning_rate=0.05,
+                    loss_function='MultiClass', random_seed=random_state, verbose=False))
+            ])
+            cb_pipeline.fit(X_train, y_train_enc)
+            models['cb'] = cb_pipeline
+            print("CatBoost completed")
+        except Exception as e:
+            print(f"CatBoost failed: {e}")
+
+        print("\nCreating Voting Ensemble...")
+        if len(models) > 1:
+            # Extract base classifiers from pipelines for voting
+            estimators = []
+            for name, pipeline in models.items():
+                # Get the classifier from the pipeline (last step)
+                classifier = pipeline.named_steps[list(pipeline.named_steps.keys())[-1]]
+                estimators.append((name, classifier))
+            
+            voting_clf = VotingClassifier(estimators=estimators, voting='soft')
+            
+            # Train voting classifier with proper preprocessing
+            scaler = StandardScaler()
+            X_train_scaled = scaler.fit_transform(X_train)
+            smote_tomek = SMOTETomek(random_state=random_state)
+            X_train_resampled, y_train_resampled = smote_tomek.fit_resample(X_train_scaled, y_train_enc)
+            voting_clf.fit(X_train_resampled, y_train_resampled)
+            
+            # Create final pipeline
+            self.pipeline = ImbPipeline([
+                ('scaler', scaler),
+                ('smote_tomek', smote_tomek),
+                ('voting', voting_clf)
+            ])
+            print("Voting ensemble completed")
+        else:
+            print("Only one model available")
+            self.pipeline = list(models.values())[0]
+    
+        print("\nCalibrating model...")
+        try:
+            # Proper calibration: train calibrator on separate data
+            if hasattr(self.pipeline, 'named_steps'):
+                base_clf = self.pipeline.named_steps[list(self.pipeline.named_steps.keys())[-1]]
+            else:
+                base_clf = self.pipeline
+            
+            # Split training data for calibration
+            X_train_cal, X_val_cal, y_train_cal, y_val_cal = train_test_split(
+                X_train, y_train_enc, test_size=0.2, random_state=random_state, stratify=y_train_enc)
+            
+            # Preprocess calibration data
+            scaler = StandardScaler()
+            X_train_scaled = scaler.fit_transform(X_train_cal)
+            smote_tomek = SMOTETomek(random_state=random_state)
+            X_train_resampled, y_train_resampled = smote_tomek.fit_resample(X_train_scaled, y_train_cal)
+            
+            # Train calibrator
+            calibrated_clf = CalibratedClassifierCV(base_clf, method='sigmoid', cv=3)
+            calibrated_clf.fit(X_train_resampled, y_train_resampled)
+            
+            # Create final calibrated pipeline
+            self.pipeline = ImbPipeline([
+                ('scaler', scaler),
+                ('smote_tomek', smote_tomek),
+                ('calibrated', calibrated_clf)
+            ])
+            print("Calibration completed")
+        except Exception as e:
+            print(f"Calibration failed: {e}")
+
+        # Proper evaluation (NO SMOTE on test set)
+        try:
+            # Apply only scaling to test set (NO SMOTE)
+            X_test_scaled = self.pipeline.named_steps['scaler'].transform(X_test)
+            y_pred = self.pipeline.named_steps['calibrated'].predict(X_test_scaled)
+            
+            if not self.use_ordinal:
+                y_pred_labels = self.label_encoder.inverse_transform(y_pred)
+                y_test_labels = y_test
+            else:
+                inv_map = {v: k for k, v in self.ordinal_map.items()}
+                y_pred_labels = [inv_map[p] for p in y_pred]
+                y_test_labels = [inv_map[t] for t in y_test_enc]
+    
+            f1 = f1_score(y_test_labels, y_pred_labels, average='weighted')
+            bal_acc = balanced_accuracy_score(y_test_labels, y_pred_labels)
+            print(f"\n{'='*50}")
+            print(f"Weighted F1 Score: {f1:.2%}")
+            print(f"Balanced Accuracy: {bal_acc:.2%}")
+            
+            print("\nClassification Report:")
+            print(classification_report(y_test_labels, y_pred_labels))
+            print(f"{'='*50}")
+            
+        except Exception as e:
+            print(f"Evaluation failed: {e}")
+            import traceback
+            traceback.print_exc()
+            f1 = 0.0
+            bal_acc = 0.0
+
+        # Extract feature importance from Random Forest if available
+        if 'rf' in models:
+            rf_pipeline = models['rf']
+            rf_model = rf_pipeline.named_steps['rf']
+            self.feature_importance = pd.Series(
+                rf_model.feature_importances_, index=self.feature_names).sort_values(ascending=False)
+            
+            print("\nTop 10 Most Important Features:")
+            for i, (feat, imp) in enumerate(self.feature_importance.head(10).items(), 1):
+                print(f"  {i}. {feat}: {imp:.2%}")
+
+        self.training_date = datetime.now()
+        self.model_metadata = {
+            'version': '14.0',
+            'f1_weighted': float(f1),
+            'balanced_accuracy': float(bal_acc),
+            'n_features': len(self.feature_names),
+            'classes': self.class_names,
+            'use_ordinal': self.use_ordinal,
+            'mode': self.mode,
+            'min_questions': self.min_questions,
+            'entropy_threshold': self.entropy_threshold
+        }
+
+        print("\n" + "=" * 80)
+        print("TRAINING COMPLETED SUCCESSFULLY")
+        print("=" * 80)
+        return self
+    
+    def calculate_normalized_entropy(self, proba: np.ndarray) -> float:
+        """Calculate normalized entropy consistently"""
+        entropy = -np.sum(proba * np.log2(proba + 1e-10))
+        max_entropy = np.log2(len(proba))
+        return entropy / max_entropy if max_entropy > 0 else 0
+    
+    def deterministic_imputation(self, question: str) -> float:
+        """Deterministic imputation using median (more robust than mode)"""
+        if hasattr(self, 'feature_medians') and question in self.feature_medians:
+            return float(self.feature_medians[question])
+        
+        dist = self.get_real_distribution(question)
+        if dist:
+            return float(max(dist.items(), key=lambda x: x[1])[0])
+        return 2.0
+    
+    def predict_proba(self, user_data: Dict) -> np.ndarray:
+        """Predict class probabilities with caching"""
+        try:
+            cache_key = self._get_cache_key(user_data)
+            if cache_key in self._prediction_cache:
+                return self._prediction_cache[cache_key]
+            
+            if len(self._prediction_cache) > self._max_cache_size:
+                keys_to_remove = list(self._prediction_cache.keys())[:self._max_cache_size // 5]
+                for key in keys_to_remove:
+                    del self._prediction_cache[key]
+            
+            X_df = pd.DataFrame([user_data])
+            X_df = self.engineer_features(X_df)
+            
+            for col in self.feature_names:
+                if col not in X_df.columns:
+                    if col in self.indirect_questions:
+                        X_df[col] = self.deterministic_imputation(col)
+                    elif hasattr(self, 'feature_means') and col in self.feature_means:
+                        X_df[col] = self.feature_means[col]
+                    else:
+                        X_df[col] = 0
+                else:
+                    X_df[col] = X_df[col].fillna(self.feature_medians.get(col, 0))
+
+            X = X_df[self.feature_names]
+            
+            # Apply pipeline preprocessing (scaling only, no SMOTE in inference)
+            if hasattr(self.pipeline, 'named_steps'):
+                X_scaled = self.pipeline.named_steps['scaler'].transform(X)
+                proba = self.pipeline.named_steps['calibrated'].predict_proba(X_scaled)[0]
+            else:
+                proba = self.pipeline.predict_proba(X)[0]
+            
+            self._prediction_cache[cache_key] = proba
+            return proba
+    
+        except Exception as e:
+            print(f"Prediction error: {e}")
+            return np.ones(len(self.class_names)) / len(self.class_names)
+    
+    def get_prediction(self, user_data: Dict) -> Dict:
+        """
+        Main prediction API for UI
+        Returns complete prediction result
+        """
+        try:
+            proba = self.predict_proba(user_data)
+            pred_idx = int(np.argmax(proba))
+            
+            if self.use_ordinal:
+                inv_ordinal = {v: k for k, v in self.ordinal_map.items()}
+                prediction = inv_ordinal.get(pred_idx, "Unknown")
+            else:
+                prediction = self.label_encoder.inverse_transform([pred_idx])[0]
+            
+            sorted_probs = np.sort(proba)[::-1]
+            top1 = float(sorted_probs[0])
+            top2 = float(sorted_probs[1]) if len(sorted_probs) > 1 else 0.0
+            margin = top1 - top2
+            confidence = top1 * (0.85 if margin < 0.15 else 1.0)
+            
+            normalized_entropy = self.calculate_normalized_entropy(proba)
+            
+            all_probs = []
+            sorted_indices = np.argsort(proba)[::-1]
+            if self.use_ordinal:
+                inv_ordinal = {v: k for k, v in self.ordinal_map.items()}
+                for i in sorted_indices:
+                    label = inv_ordinal.get(i, f"Class_{i}")
+                    all_probs.append((label, float(proba[i])))
+            else:
+                for i in sorted_indices:
+                    label = self.label_encoder.inverse_transform([i])[0]
+                    all_probs.append((label, float(proba[i])))
+            
+            return {
+                'diagnosis': prediction,
+                'confidence': confidence,
+                'margin': margin,
+                'entropy': normalized_entropy,
+                'probabilities': all_probs,
+                'uncertain': margin < 0.15
+            }
+            
+        except Exception as e:
+            print(f"Prediction error: {e}")
+            return {
+                'diagnosis': "Uncertain",
+                'confidence': 0.5,
+                'margin': 0.0,
+                'entropy': 1.0,
+                'probabilities': [(c, 1.0/len(self.class_names)) for c in self.class_names],
+                'uncertain': True
+            }
+    
+    def get_real_distribution(self, question: str) -> Dict[int, float]:
+        """Get real answer distribution from training data"""
+        try:
+            if question in self.value_distributions:
+                return self.value_distributions[question]
+
+            if not hasattr(self, 'X_train_original') or self.X_train_original is None:
+                return {0: 0.2, 1: 0.2, 2: 0.2, 3: 0.2, 4: 0.2}
+    
+            if question not in self.X_train_original.columns:
+                return {0: 0.2, 1: 0.2, 2: 0.2, 3: 0.2, 4: 0.2}
+    
+            values = self.X_train_original[question].dropna()
+            if len(values) == 0:
+                return {0: 0.2, 1: 0.2, 2: 0.2, 3: 0.2, 4: 0.2}
+            
+            value_counts = values.value_counts(normalize=True)
+            dist = {int(k): float(v) for k, v in value_counts.items()}
+            total = sum(dist.values())
+            if total > 0:
+                dist = {k: v / total for k, v in dist.items()}
+    
+            self.value_distributions[question] = dist
+            return dist
+        except Exception as e:
+            print(f"Distribution error for {question}: {e}")
+            return {0: 0.2, 1: 0.2, 2: 0.2, 3: 0.2, 4: 0.2}
+    
+    def calculate_information_gain(self, question: str, user_data: Dict) -> float:
+        """Calculate expected information gain for a question"""
+        try:
+            cache_key = f"ig_{question}_{self._get_cache_key(user_data)}"
+            if cache_key in self._ig_cache:
+                return self._ig_cache[cache_key]
+            
+            current_proba = self.predict_proba(user_data)
+            current_entropy = self.calculate_normalized_entropy(current_proba)
+            
+            if current_entropy < self.entropy_threshold * 0.5:
+                return 0.0
+            
+            dist = self.get_real_distribution(question)
+            sorted_answers = sorted(dist.items(), key=lambda x: x[1], reverse=True)
+            top_answers = sorted_answers[:3]
+            
+            expected_entropy = 0.0
+            base_data = user_data.copy()
+            
+            for value, prob in top_answers:
+                temp_data = base_data.copy()
+                temp_data[question] = value
+                new_proba = self.predict_proba(temp_data)
+                new_entropy = self.calculate_normalized_entropy(new_proba)
+                expected_entropy += prob * new_entropy
+            
+            ig = current_entropy - expected_entropy
+            ig = float(max(0.0, ig))
+            
+            self._ig_cache[cache_key] = ig
+            return ig
+            
+        except Exception as e:
+            print(f"Information gain error: {e}")
+            return 0.0
+    
+    def get_next_question(self, user_data: Dict, asked_questions: set) -> Optional[str]:
+        """
+        Get next question with diversity and exploration.
+        Uses top-k sampling to balance between information gain and diversity.
+        """
+        try:
+            # Safety questions first (always ask if not asked)
+            for q in self.safety_questions:
+                if q not in asked_questions:
+                    return q
+            
+            # Track which domains have been covered
+            covered_domains = set()
+            for q in asked_questions:
+                domain = self.get_question_domain(q)
+                covered_domains.add(domain)
+            
+            candidates = []
+            for q in self.assessment_questions:
+                if q in asked_questions:
+                    continue
+                
+                # Calculate information gain
+                ig = self.calculate_information_gain(q, user_data)
+                
+                # Calculate domain diversity boost (prioritize uncovered domains)
+                q_domain = self.get_question_domain(q)
+                domain_boost = 0.3 if q_domain not in covered_domains else 0.0
+                
+                # Final score = IG + domain_boost
+                score = ig + domain_boost
+                
+                candidates.append((q, score))
+            
+            if not candidates:
+                return None
+            
+            # Sort by score
+            candidates.sort(key=lambda x: x[1], reverse=True)
+            
+            # Take top K candidates (K = 3 for diversity)
+            top_k = min(3, len(candidates))
+            top_candidates = candidates[:top_k]
+            
+            # Calculate weights based on scores (higher score = higher weight)
+            weights = []
+            for _, score in top_candidates:
+                # Ensure positive weights, add small epsilon to avoid zero
+                weight = max(0.1, score + 0.1)
+                weights.append(weight)
+            
+            # Normalize weights
+            total = sum(weights)
+            if total > 0:
+                probs = [w / total for w in weights]
+            else:
+                probs = [1.0 / len(top_candidates)] * len(top_candidates)
+            
+            # Select randomly from top candidates
+            selected_idx = random.choices(range(len(top_candidates)), weights=probs, k=1)[0]
+            
+            return top_candidates[selected_idx][0]
+    
+        except Exception as e:
+            print(f"Next question error: {e}")
+            return None
+    
+    def update_state(self, user_data: Dict, question: str, answer: int) -> Dict:
+        """Update user data with new answer"""
+        updated_data = user_data.copy()
+        updated_data[question] = answer
+        return updated_data
+    
+    def should_stop(self, user_data: Dict, questions_history: List, entropy_history: deque) -> Tuple[bool, Dict]:
+        """
+        Determine if assessment should stop
+        Returns (should_stop, result_dict)
+        """
+        try:
+            MAX_QUESTIONS = 8
+            
+            if len(questions_history) < self.min_questions:
+                return False, None
+            
+            if len(questions_history) >= MAX_QUESTIONS:
+                result = self.get_prediction(user_data)
+                return True, result
+            
+            proba = self.predict_proba(user_data)
+            current_entropy = self.calculate_normalized_entropy(proba)
+            
+            entropy_history.append(current_entropy)
+            
+            if len(entropy_history) >= 3:
+                recent_entropies = list(entropy_history)[-3:]
+                entropy_changes = [abs(recent_entropies[i] - recent_entropies[i-1]) 
+                                  for i in range(1, len(recent_entropies))]
+                avg_change = np.mean(entropy_changes) if entropy_changes else 1.0
+                
+                if current_entropy < self.entropy_threshold and avg_change < 0.05:
+                    result = self.get_prediction(user_data)
+                    return True, result
+            
+            confidence = np.max(proba)
+            
+            if current_entropy < self.entropy_threshold and confidence >= 0.85:
+                result = self.get_prediction(user_data)
+                return True, result
+            
+            return False, None
+            
+        except Exception as e:
+            print(f"Stop condition error: {e}")
+            return False, None
+    
+    def run_step(self, user_data: Dict, asked_questions: set, questions_history: List, entropy_history: deque) -> Dict:
+        """
+        Main orchestration API for UI
+        Returns either next question or final result
+        """
+        should_stop, result = self.should_stop(user_data, questions_history, entropy_history)
+        
+        if should_stop:
+            return {
+                'status': 'complete',
+                'result': result
+            }
+        
+        next_q = self.get_next_question(user_data, asked_questions)
+        
+        if next_q is None:
+            result = self.get_prediction(user_data)
+            return {
+                'status': 'complete',
+                'result': result
+            }
+        
+        return {
+            'status': 'continue',
+            'next_question': next_q,
+            'question_text': self.questions_mapping.get(next_q, next_q),
+            'answer_options': self.answer_options
+        }
+    
+    def get_local_crisis_resources(self) -> Dict[str, str]:
+        """Get local crisis resources"""
+        return {
+            "Egyptian General Secretariat of Mental Health": "08008880700",
+            "Hotline from mobile": "0220816831",
+            "Emergency": "123"
+        }
+    
+    def check_safety(self, answers: Dict) -> Tuple[int, List[str]]:
+        """Check for safety concerns"""
+        try:
+            risk = 0
+            factors = []
+    
+            self_harm = answers.get('Self_Harm_Thoughts', 0)
+            if self_harm >= 4:
+                risk = 3
+                factors.append("Severe self-harm ideation")
+            elif self_harm >= 3:
+                risk = max(risk, 2)
+                factors.append("High self-harm ideation")
+            elif self_harm >= 2:
+                risk = max(risk, 1)
+                factors.append("Mild self-harm ideation")
+    
+            return risk, factors
+        except Exception as e:
+            print(f"Safety check error: {e}")
+            return 0, []
+    
+    def save_model(self, path: str = 'models/') -> Optional[str]:
+        """Save the trained model"""
+        try:
+            if not os.path.exists(path):
+                os.makedirs(path)
+            
+            suffix = "ordinal" if self.use_ordinal else "multiclass"
+            model_path = f"{path}/depression_v14_{suffix}_{self.mode}.joblib"
+            
+            # Remove old model if exists
+            if os.path.exists(model_path):
+                os.remove(model_path)
+                print(f"Removed old model: {model_path}")
+            
+            feature_importance_dict = {}
+            if hasattr(self, 'feature_importance') and self.feature_importance is not None:
+                feature_importance_dict = self.feature_importance.to_dict()
+            
+            save_data = {
+                'version': '14.0',
+                'pipeline': self.pipeline,
+                'label_encoder': self.label_encoder,
+                'feature_names': self.feature_names,
+                'class_names': self.class_names,
+                'feature_importance': feature_importance_dict,
+                'model_metadata': self.model_metadata,
+                'questions_mapping': self.questions_mapping,
+                'indirect_questions': self.indirect_questions,
+                'safety_questions': self.safety_questions,
+                'recommendations': self.recommendations,
+                'value_distributions': self.value_distributions,
+                'use_ordinal': self.use_ordinal,
+                'ordinal_map': getattr(self, 'ordinal_map', None),
+                'feature_means': getattr(self, 'feature_means', {}),
+                'feature_medians': getattr(self, 'feature_medians', {}),
+                'feature_modes': getattr(self, 'feature_modes', {}),
+                'mode': self.mode,
+                'min_questions': self.min_questions,
+                'required_domains': self.required_domains,
+                'entropy_threshold': self.entropy_threshold,
+                'answer_options': self.answer_options,
+                'answer_values': self.answer_values
+            }
+            
+            joblib.dump(save_data, model_path)
+            print(f"Model saved: {model_path}")
+            return model_path
+            
+        except Exception as e:
+            print(f"Error saving model: {e}")
+            return None
+    
+    def load_model(self, path: str):
+        """Load a trained model"""
+        print(f"Loading model: {path}")
+        data = joblib.load(path)
+        
+        self.pipeline = data['pipeline']
+        self.label_encoder = data['label_encoder']
+        self.feature_names = data['feature_names']
+        self.class_names = data['class_names']
+        self.feature_importance = pd.Series(data['feature_importance']) if data['feature_importance'] else None
+        self.model_metadata = data['model_metadata']
+        self.questions_mapping = data['questions_mapping']
+        self.indirect_questions = data['indirect_questions']
+        self.safety_questions = data['safety_questions']
+        self.recommendations = data['recommendations']
+        self.value_distributions = data.get('value_distributions', {})
+        self.use_ordinal = data.get('use_ordinal', False)
+        self.ordinal_map = data.get('ordinal_map', None)
+        self.feature_means = data.get('feature_means', {})
+        self.feature_medians = data.get('feature_medians', {})
+        self.feature_modes = data.get('feature_modes', {})
+        self.mode = data.get('mode', 'clinical')
+        self.min_questions = data.get('min_questions', 5)
+        self.required_domains = data.get('required_domains', 2)
+        self.entropy_threshold = data.get('entropy_threshold', 0.35)
+        self.answer_options = data.get('answer_options', {0: "Never", 1: "Rarely", 2: "Sometimes", 3: "Often", 4: "Always"})
+        self.answer_values = data.get('answer_values', {"Never": 0, "Rarely": 1, "Sometimes": 2, "Often": 3, "Always": 4})
+        
+        self.assessment_questions = self.indirect_questions.copy()
+        self._prediction_cache = {}
+        self._ig_cache = {}
+        
+        print("Model loaded successfully")
+        return self
+
+
+def train_and_save_model(data_path='Merged_Surveyyy.csv', mode='clinical'):
+    """
+    Train and save the model
+    Can be called programmatically or via command line
+    """
+    print("=" * 80)
+    print("CLINICAL DEPRESSION SCREENER V14.0 - TRAINING MODE")
+    print("=" * 80)
+    
+    try:
+        df = pd.read_csv(data_path)
+        print(f"Data loaded: {len(df)} samples")
+    except Exception as e:
+        print(f"Error loading data: {e}")
+        return None
+    
+    try:
+        screener = ClinicalDepressionScreenerV14(
+            df, 
+            use_ordinal=True, 
+            enable_shap=False, 
+            mode=mode
+        )
+        screener.train()
+        model_path = screener.save_model()
+        
+        if model_path:
+            print(f"\nModel saved successfully: {model_path}")
+        else:
+            print("\nFailed to save model")
+        
+        return screener
+        
+    except Exception as e:
+        print(f"Error during training: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description='Train Clinical Depression Screener V14.0')
+    parser.add_argument('--data', type=str, default='Merged_Surveyyy.csv', 
+                        help='Path to CSV data file')
+    parser.add_argument('--mode', type=str, default='clinical', choices=['fast', 'clinical'],
+                        help='Mode: fast (screening) or clinical (diagnostic)')
+    args = parser.parse_args()
+    
+    train_and_save_model(data_path=args.data, mode=args.mode)
+
+
