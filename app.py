@@ -202,7 +202,7 @@ st.markdown("""
     font-weight: 600;
 }
 
-/* Result card */
+/* Result card - Simplified */
 .result-card {
     background: rgba(100, 195, 191, 0.08);
     border: 1px solid rgba(100, 195, 191, 0.3);
@@ -243,10 +243,21 @@ st.markdown("""
     box-shadow: none;
 }
 
+/* Hide progress bar and other technical details */
+.stProgress, .stProgress > div {
+    display: none !important;
+}
+
 img {
     border: none;
     outline: none;
     background: transparent;
+}
+
+/* Hide any other technical elements */
+.stMarkdown p:has(.stProgress), 
+.element-container:has(.stProgress) {
+    display: none;
 }
 </style>
 """, unsafe_allow_html=True)
@@ -349,66 +360,45 @@ if model is None:
 # MAIN FLOW - UI ONLY, ALL LOGIC IN MODEL
 # =========================
 if st.session_state.assessment_complete:
-    # Display final result
+    # Display final result - simplified version
     result = st.session_state.final_result
     
+    # Get diagnosis and recommendation
+    diagnosis = result['diagnosis']
+    
+    # Define recommendations based on diagnosis
+    if 'Severe' in diagnosis:
+        recommendation = "SEVERE depression indicators. Professional consultation is strongly recommended."
+        alert_class = "safety-alert"
+    elif 'Mild' in diagnosis:
+        recommendation = "Mild symptoms detected. Consider self-care, stress management, and monitoring."
+        alert_class = "safety-alert"
+    elif 'Uncertain' in diagnosis:
+        recommendation = "Uncertain prediction. Please consider consulting a professional."
+        alert_class = "safety-alert"
+    else:
+        recommendation = "Your mental state appears healthy. Maintain good habits and regular self-care."
+        alert_class = "safety-alert"
+    
+    # Display diagnosis only
     st.markdown(
         f"""
         <div class="result-card">
-            <h2 style="color:#64c3bf; font-size:1.8rem; margin-bottom:10px;">{result['diagnosis']}</h2>
-            <p style="color:#FFFFFF; font-size:15px; line-height:1.5;">
-                Confidence: {result['confidence']:.1%}<br>
-                Entropy: {result['entropy']:.3f}
-            </p>
+            <h2 style="color:#64c3bf; font-size:2rem; margin-bottom:15px;">{diagnosis}</h2>
         </div>
         """,
         unsafe_allow_html=True
     )
     
-    # Display recommendations based on diagnosis
-    diagnosis = result['diagnosis']
-    if 'Severe' in diagnosis:
-        st.markdown(
-            """
-            <div class="safety-alert">
-                <p style="color:#64c3bf; margin:0;">SEVERE depression indicators. Professional consultation is strongly recommended.</p>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-    elif 'Mild' in diagnosis:
-        st.markdown(
-            """
-            <div class="safety-alert">
-                <p style="color:#64c3bf; margin:0;">Mild symptoms detected. Consider self-care, stress management, and monitoring.</p>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-    elif 'Uncertain' in diagnosis:
-        st.markdown(
-            """
-            <div class="safety-alert">
-                <p style="color:#64c3bf; margin:0;">Uncertain prediction. Please consider consulting a professional.</p>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-    else:
-        st.markdown(
-            """
-            <div class="safety-alert">
-                <p style="color:#64c3bf; margin:0;">Your mental state appears healthy. Maintain good habits and regular self-care.</p>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-    
-    # Display probabilities
-    st.markdown("### Probabilities")
-    for label, prob in result['probabilities'][:3]:
-        if prob > 0.01:
-            st.progress(prob, text=f"{label}: {prob:.1%}")
+    # Display recommendation
+    st.markdown(
+        f"""
+        <div class="{alert_class}">
+            <p style="color:#64c3bf; margin:0; font-size:16px;">{recommendation}</p>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
     
     # Restart button
     col1, col2, col3 = st.columns([1, 2, 1])
@@ -496,7 +486,7 @@ else:
                 st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
     
-    # Show progress (questions answered)
+    # Show progress (questions answered) - simplified
     questions_count = len(st.session_state.questions_history)
     if questions_count > 0:
-        st.caption(f"Questions answered: {questions_count}")
+        st.caption(f"Question {questions_count + 1} of up to 8")
