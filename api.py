@@ -8,18 +8,18 @@ import numpy as np
 import uuid
 from collections import deque
 import logging
+import sys
+import os
 
-# Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
-    title="Clinical Depression Screener API",
-    description="Adaptive clinical depression screening with uncertainty-driven question selection",
-    version="13.0"
+    title="EaseUp Mental Health API",
+    description="3-Dimensional Mental Health Assessment: Depression, Anxiety, and Stress Scores",
+    version="2.0"
 )
 
-# Add CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -28,13 +28,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-# =========================
-# Data Models
-# =========================
+sys.path.append(os.path.dirname(__file__))
 
 class AssessmentState:
-    """Store assessment state between API calls"""
     def __init__(self, session_id: str):
         self.session_id = session_id
         self.user_data: Dict[str, float] = {}
@@ -42,11 +38,9 @@ class AssessmentState:
         self.questions_history: List[Dict] = []
         self.entropy_history: deque = deque(maxlen=10)
         self.assessment_complete: bool = False
-        self.final_result: Optional[Dict] = None
-
+        self.final_scores: Optional[Dict] = None
 
 class UserInput(BaseModel):
-    """Input for direct prediction - matches V13 features"""
     Anxious_On_Edge: float = Field(0, ge=0, le=4)
     Unable_Stop_Worrying: float = Field(0, ge=0, le=4)
     Trouble_Relaxing: float = Field(0, ge=0, le=4)
@@ -66,73 +60,63 @@ class UserInput(BaseModel):
     Nervous_Academic_Pressure: float = Field(0, ge=0, le=4)
     Self_Harm_Thoughts: float = Field(0, ge=0, le=4)
 
-
 class AnswerRequest(BaseModel):
-    """Request model for submitting an answer"""
     session_id: str
     question: str
     answer: int = Field(..., ge=0, le=4)
 
-
 class StartResponse(BaseModel):
-    """Response model for starting assessment"""
     session_id: str
     status: str
     question: Optional[str] = None
     question_text: Optional[str] = None
     answer_options: Optional[Dict[int, str]] = None
 
-
 class NextQuestionResponse(BaseModel):
-    """Response model for next question"""
     status: str
     question: Optional[str] = None
     question_text: Optional[str] = None
     answer_options: Optional[Dict[int, str]] = None
     result: Optional[Dict[str, Any]] = None
 
-
 class PredictionResponse(BaseModel):
-    """Response model for prediction"""
-    prediction: str
-    probabilities: List[float]
+    depression_score: float
+    anxiety_score: float
+    stress_score: float
+    anxiety_stress_gap: float
+    overall_risk_score: float
+    severity_level: str
+    diagnosis: str
     confidence: float
-    entropy: float
     uncertain: bool
 
-
-# =========================
-# Load Model - Single Source of Truth
-# =========================
-
 print("=" * 80)
-print("LOADING CLINICAL DEPRESSION SCREENER V13")
+print("LOADING EASEUP MENTAL HEALTH API V2.0")
 print("=" * 80)
 
-# Import model class
-import sys
-import os
-sys.path.append(os.path.dirname(__file__))
-
-# Try to import from different possible file names
 ModelClass = None
 for module_name in ['V14', 'ClinicalDepressionScreenerV14', 'model_v14_production']:
     try:
         module = __import__(module_name)
-        if hasattr(module, 'ClinicalDepressionScreenerV14'):
+        if hasattr(module, 'ExtendedDepressionScreener'):
+            ModelClass = getattr(module, 'ExtendedDepressionScreener')
+            print(f"Imported ExtendedDepressionScreener from {module_name}.py")
+            break
+        elif hasattr(module, 'ClinicalDepressionScreenerV14'):
             ModelClass = getattr(module, 'ClinicalDepressionScreenerV14')
-            print(f"Imported from {module_name}.py")
+            print(f"Imported ClinicalDepressionScreenerV14 from {module_name}.py")
             break
     except ImportError:
         continue
 
 if ModelClass is None:
-    raise ImportError("Could not find ClinicalDepressionScreenerV14 class")
+    raise ImportError("Could not find ExtendedDepressionScreener or ClinicalDepressionScreenerV14 class")
 
-# Load the trained model
 model = None
 model_paths = [
     "models/depression_v14_ordinal_clinical.joblib",
+    "./models/depression_v14_ordinal_clinical.joblib",
+    "D:/FCIS/3rd/2nd term/SW2/EaseUp/models/Survey Model/models/depression_v14_ordinal_clinical.joblib",
 ]
 
 for model_path in model_paths:
@@ -141,9 +125,10 @@ for model_path in model_paths:
             model = ModelClass()
             model.load_model(model_path)
             print(f"Model loaded successfully from {model_path}")
-            print(f"Model version: {model.model_metadata.get('version', 'unknown')}")
-            print(f"Features: {len(model.feature_names)}")
-            print(f"Classes: {model.class_names}")
+            if hasattr(model, 'model_metadata'):
+                print(f"Model version: {model.model_metadata.get('version', 'unknown')}")
+            print(f"Features: {len(model.feature_names) if hasattr(model, 'feature_names') else 'N/A'}")
+            print(f"Classes: {model.class_names if hasattr(model, 'class_names') else 'N/A'}")
             break
         except Exception as e:
             print(f"Error loading from {model_path}: {e}")
@@ -151,65 +136,37 @@ for model_path in model_paths:
 
 if model is None:
     print("WARNING: No model found. API will run in fallback mode.")
-    print("Please train the model first using: python V12.py")
-
-
-# =========================
-# Session Management
-# =========================
+    print("Please train the model first using: python V14.py")
 
 active_sessions: Dict[str, AssessmentState] = {}
 
-
 @app.on_event("shutdown")
 def shutdown_event():
-    """Clean up on server shutdown"""
     logger.info("Shutting down API server...")
     active_sessions.clear()
 
-
-# =========================
-# NO duplicate feature engineering - ALL handled by model
-# =========================
-
-def prepare_user_data_for_model(user_dict: Dict[str, float]) -> Dict[str, float]:
-    """
-    Prepare user data for model prediction.
-    Model handles all feature engineering internally.
-    """
-    # Just pass the data as-is - model will handle feature engineering
-    return user_dict
-
-
-# =========================
-# Endpoints
-# =========================
-
 @app.get("/")
 def home():
-    """Health check endpoint"""
     return {
-        "message": "Clinical Depression Screener API V13.0",
+        "message": "EaseUp Mental Health API",
+        "version": "2.0",
         "status": "running",
         "model_loaded": model is not None,
-        "model_info": model.model_metadata if model else None
+        "endpoints": ["/predict", "/start", "/answer", "/crisis-resources", "/questions", "/docs"],
+        "model_info": model.model_metadata if model and hasattr(model, 'model_metadata') else None
     }
-
 
 @app.get("/start", response_model=StartResponse)
 def start_assessment():
-    """Start a new adaptive assessment session"""
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded. Please train the model first.")
     
-    # Create new session
     session_id = str(uuid.uuid4())
     state = AssessmentState(session_id)
     active_sessions[session_id] = state
     
     logger.info(f"New session started: {session_id}")
     
-    # Get first question
     step_result = model.run_step(
         state.user_data,
         set(state.asked_questions),
@@ -219,7 +176,10 @@ def start_assessment():
     
     if step_result['status'] == 'complete':
         state.assessment_complete = True
-        state.final_result = step_result['result']
+        if hasattr(model, 'get_extended_scores'):
+            state.final_scores = model.get_extended_scores(state.user_data)
+        else:
+            state.final_scores = step_result['result']
         return StartResponse(
             session_id=session_id,
             status='complete'
@@ -233,10 +193,8 @@ def start_assessment():
             answer_options=step_result['answer_options']
         )
 
-
 @app.post("/answer", response_model=NextQuestionResponse)
 def submit_answer(request: AnswerRequest):
-    """Submit an answer and get the next question"""
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
     
@@ -250,7 +208,6 @@ def submit_answer(request: AnswerRequest):
     
     logger.info(f"Session {request.session_id}: Answer {request.answer} for {request.question}")
     
-    # Update state with answer - model handles everything
     state.user_data = model.update_state(state.user_data, request.question, request.answer)
     state.asked_questions.append(request.question)
     state.questions_history.append({
@@ -259,13 +216,16 @@ def submit_answer(request: AnswerRequest):
         'a_text': model.answer_options.get(request.answer, "Unknown")
     })
     
-    # Check safety
     risk, factors = model.check_safety(state.user_data)
     if risk >= 3:
         logger.warning(f"Session {request.session_id}: CRISIS detected - risk level {risk}")
-        result = model.get_prediction(state.user_data)
+        if hasattr(model, 'get_extended_scores'):
+            scores = model.get_extended_scores(state.user_data)
+            result = scores
+        else:
+            result = model.get_prediction(state.user_data)
         state.assessment_complete = True
-        state.final_result = result
+        state.final_scores = result
         del active_sessions[request.session_id]
         
         return NextQuestionResponse(
@@ -273,7 +233,6 @@ def submit_answer(request: AnswerRequest):
             result=result
         )
     
-    # Run next step
     step_result = model.run_step(
         state.user_data,
         set(state.asked_questions),
@@ -283,12 +242,17 @@ def submit_answer(request: AnswerRequest):
     
     if step_result['status'] == 'complete':
         state.assessment_complete = True
-        state.final_result = step_result['result']
+        if hasattr(model, 'get_extended_scores'):
+            scores = model.get_extended_scores(state.user_data)
+            state.final_scores = scores
+            result = scores
+        else:
+            result = step_result['result']
         del active_sessions[request.session_id]
         
         return NextQuestionResponse(
             status='complete',
-            result=step_result['result']
+            result=result
         )
     else:
         return NextQuestionResponse(
@@ -298,49 +262,65 @@ def submit_answer(request: AnswerRequest):
             answer_options=step_result['answer_options']
         )
 
-
 @app.post("/predict", response_model=PredictionResponse)
 def predict_direct(data: UserInput):
-    """
-    Direct prediction without adaptive questioning.
-    Model handles ALL feature engineering internally.
-    """
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
     
     try:
-        # Convert to dict - model handles feature engineering
         user_dict = data.dict()
         
-        # Get prediction from model
-        result = model.get_prediction(user_dict)
-        
-        # Extract probabilities in correct order
-        proba = [0.0, 0.0, 0.0]
-        for label, prob in result['probabilities']:
-            if label == "Not Depressed":
-                proba[0] = prob
-            elif label == "Mild":
-                proba[1] = prob
-            elif label == "Severe":
-                proba[2] = prob
-        
-        return PredictionResponse(
-            prediction=result['diagnosis'],
-            probabilities=proba,
-            confidence=result['confidence'],
-            entropy=result['entropy'],
-            uncertain=result['uncertain']
-        )
+        if hasattr(model, 'get_extended_scores'):
+            scores = model.get_extended_scores(user_dict)
+            return PredictionResponse(
+                depression_score=scores['depression_score'],
+                anxiety_score=scores['anxiety_score'],
+                stress_score=scores['stress_score'],
+                anxiety_stress_gap=scores['anxiety_stress_gap'],
+                overall_risk_score=scores['overall_risk_score'],
+                severity_level=scores['severity_level'],
+                diagnosis=scores['diagnosis'],
+                confidence=scores['confidence'],
+                uncertain=scores['uncertain']
+            )
+        else:
+            result = model.get_prediction(user_dict)
+            proba = [0.0, 0.0, 0.0]
+            for label, prob in result['probabilities']:
+                if label == "Not Depressed":
+                    proba[0] = prob
+                elif label == "Mild":
+                    proba[1] = prob
+                elif label == "Severe":
+                    proba[2] = prob
+            
+            depression_score = max(proba) * 100
+            
+            return PredictionResponse(
+                depression_score=depression_score,
+                anxiety_score=50.0,
+                stress_score=50.0,
+                anxiety_stress_gap=0.0,
+                overall_risk_score=depression_score,
+                severity_level="Mild" if depression_score >= 40 else "Minimal",
+                diagnosis=result['diagnosis'],
+                confidence=result['confidence'],
+                uncertain=result['uncertain']
+            )
         
     except Exception as e:
         logger.error(f"Prediction error: {e}")
         raise HTTPException(status_code=400, detail=f"Prediction error: {str(e)}")
 
+@app.get("/scores")
+def get_scores_direct():
+    return {
+        "available_scores": ["depression_score", "anxiety_score", "stress_score"],
+        "description": "Use POST /predict with full user data to get 3-dimensional scores"
+    }
 
 @app.get("/session/{session_id}")
 def get_session_state(session_id: str):
-    """Get current session state (for debugging)"""
     if session_id not in active_sessions:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -353,21 +333,17 @@ def get_session_state(session_id: str):
         "entropy_history": list(state.entropy_history)
     }
 
-
 @app.delete("/session/{session_id}")
 def delete_session(session_id: str):
-    """Delete a session"""
     if session_id in active_sessions:
         del active_sessions[session_id]
         logger.info(f"Session deleted: {session_id}")
         return {"message": "Session deleted"}
     raise HTTPException(status_code=404, detail="Session not found")
 
-
 @app.get("/crisis-resources")
 def get_crisis_resources():
-    """Get local crisis resources"""
-    if model:
+    if model and hasattr(model, 'get_local_crisis_resources'):
         return model.get_local_crisis_resources()
     else:
         return {
@@ -376,10 +352,8 @@ def get_crisis_resources():
             "Emergency": "123"
         }
 
-
 @app.get("/questions")
 def get_all_questions():
-    """Get all available questions"""
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
     
@@ -394,15 +368,12 @@ def get_all_questions():
     
     return {"questions": questions, "total": len(questions)}
 
-
 @app.get("/model-info")
 def get_model_info():
-    """Get model metadata"""
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
     
-    return model.model_metadata
-
+    return model.model_metadata if hasattr(model, 'model_metadata') else {"version": "unknown"}
 
 if __name__ == "__main__":
     import uvicorn

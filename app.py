@@ -6,16 +6,10 @@ import base64
 import os
 from collections import deque
 
-# إخفاء جميع التحذيرات
 warnings.filterwarnings('ignore')
 
-# =========================
-# PAGE CONFIG
-# =========================
 def get_favicon():
-    logo_paths = [
-        "logo.png", "assets/logo.png", "images/logo.png", "static/logo.png"
-    ]
+    logo_paths = ["logo.png", "assets/logo.png", "images/logo.png", "static/logo.png"]
     for path in logo_paths:
         if os.path.exists(path):
             return path
@@ -35,14 +29,8 @@ else:
         layout="centered"
     )
 
-# =========================
-# FUNCTION TO GET BACKGROUND IMAGE
-# =========================
 def get_background_image():
-    possible_paths = [
-        "bg.jpg", "background.jpg", "assets/bg.jpg", "images/bg.jpg",
-        "static/bg.jpg", "bg.png", "background.png", "assets/background.jpg"
-    ]
+    possible_paths = ["bg.jpg", "background.jpg", "assets/bg.jpg", "images/bg.jpg", "static/bg.jpg", "bg.png", "background.png", "assets/background.jpg"]
     for path in possible_paths:
         if os.path.exists(path):
             return path
@@ -81,13 +69,8 @@ def set_background_image():
 
 set_background_image()
 
-# =========================
-# FUNCTION TO GET LOGO AS BASE64
-# =========================
 def get_logo_base64():
-    logo_paths = [
-        "logo.png", "assets/logo.png", "images/logo.png", "static/logo.png"
-    ]
+    logo_paths = ["logo.png", "assets/logo.png", "images/logo.png", "static/logo.png"]
     for path in logo_paths:
         if os.path.exists(path):
             try:
@@ -97,17 +80,11 @@ def get_logo_base64():
                 continue
     return None
 
-# =========================
-# MINIMAL UI - TEAL & BLACK THEME
-# =========================
 st.markdown("""
 <style>
-/* Hide unnecessary Streamlit elements */
 #MainMenu, footer, header {
     visibility: hidden;
 }
-
-/* Main container */
 .block-container {
     max-width: 650px;
     margin: auto;
@@ -118,15 +95,11 @@ st.markdown("""
     box-shadow: 0 0 40px rgba(100, 195, 191, 0.15);
     border: 1px solid rgba(100, 195, 191, 0.2);
 }
-
-/* Header container */
 .header-container {
     text-align: center;
     margin-bottom: 20px;
     background: transparent;
 }
-
-/* Logo image */
 .logo-img {
     width: 180px;
     height: auto;
@@ -135,13 +108,10 @@ st.markdown("""
     filter: drop-shadow(0 0 10px rgba(100, 195, 191, 0.3));
     background: transparent;
 }
-
 .logo-img:hover {
     transform: scale(1.05);
     filter: drop-shadow(0 0 20px rgba(100, 195, 191, 0.5));
 }
-
-/* Title */
 .main-title {
     text-align: center;
     color: #64c3bf !important;
@@ -150,8 +120,6 @@ st.markdown("""
     margin-bottom: 0.2rem;
     letter-spacing: 2px;
 }
-
-/* Subtitle */
 .subtitle {
     text-align: center;
     color: #64c3bf;
@@ -159,8 +127,6 @@ st.markdown("""
     margin-top: -8px;
     opacity: 0.8;
 }
-
-/* Question text */
 .question {
     font-size: 22px;
     font-weight: 400;
@@ -169,8 +135,6 @@ st.markdown("""
     line-height: 1.5;
     margin: 2rem 0;
 }
-
-/* Answer buttons */
 .stButton button {
     background: linear-gradient(135deg, #64c3bf, #4aa8a4);
     color: white;
@@ -187,22 +151,17 @@ st.markdown("""
     line-height: 1.3;
     min-height: 65px;
 }
-
 .stButton button:hover {
     transform: translateY(-2px);
     box-shadow: 0 8px 25px rgba(100, 195, 191, 0.4);
     background: linear-gradient(135deg, #7dd4d0, #64c3bf);
 }
-
-/* Next button */
 .next-button button {
     background: linear-gradient(135deg, #64c3bf, #4aa8a4);
     min-height: 50px;
     font-size: 16px;
     font-weight: 600;
 }
-
-/* Result card - Simplified */
 .result-card {
     background: rgba(100, 195, 191, 0.08);
     border: 1px solid rgba(100, 195, 191, 0.3);
@@ -211,8 +170,6 @@ st.markdown("""
     text-align: center;
     margin-top: 20px;
 }
-
-/* Safety alert */
 .safety-alert {
     background: rgba(100, 195, 191, 0.15);
     border: 1px solid rgba(100, 195, 191, 0.5);
@@ -221,110 +178,86 @@ st.markdown("""
     text-align: center;
     margin-top: 20px;
 }
-
-/* Warning text */
 .warning-text {
     color: #64c3bf;
     text-align: center;
     font-size: 13px;
     margin-bottom: 20px;
 }
-
-/* Restart button */
 .restart-button button {
     background: rgba(100, 195, 191, 0.15);
     border: 1px solid rgba(100, 195, 191, 0.4);
     min-height: 45px;
 }
-
 .restart-button button:hover {
     background: rgba(100, 195, 191, 0.3);
     transform: none;
     box-shadow: none;
 }
-
-/* Hide progress bar and other technical details */
-.stProgress, .stProgress > div {
-    display: none !important;
+.score-container {
+    display: flex;
+    justify-content: space-between;
+    gap: 15px;
+    margin: 20px 0;
 }
-
-img {
-    border: none;
-    outline: none;
-    background: transparent;
+.score-card {
+    background: rgba(100, 195, 191, 0.1);
+    border-radius: 16px;
+    padding: 15px;
+    text-align: center;
+    flex: 1;
 }
-
-/* Hide any other technical elements */
-.stMarkdown p:has(.stProgress), 
-.element-container:has(.stProgress) {
-    display: none;
+.score-value {
+    font-size: 32px;
+    font-weight: bold;
+    color: #64c3bf;
+}
+.score-label {
+    font-size: 12px;
+    color: #aaa;
+    margin-top: 5px;
+}
+.progress-bar-container {
+    background: rgba(255,255,255,0.1);
+    border-radius: 10px;
+    height: 8px;
+    margin: 10px 0;
+}
+.progress-bar {
+    background: #64c3bf;
+    border-radius: 10px;
+    height: 8px;
+    transition: width 0.3s ease;
 }
 </style>
 """, unsafe_allow_html=True)
 
-# =========================
-# LOAD MODEL - SINGLE SOURCE OF TRUTH
-# =========================
 @st.cache_resource
 def load_model():
-    """Load the trained V13 model"""
-    from V14 import ClinicalDepressionScreenerV14
+    from V14 import ExtendedDepressionScreener
     
     model_paths = [
         "models/depression_v14_ordinal_clinical.joblib",
     ]
     
+    import sys
+    sys.path.append("D:/FCIS/3rd/2nd term/SW2/EaseUp/models/Survey Model")
+    
     for model_path in model_paths:
-        if os.path.exists(model_path):
+        full_path = os.path.join("D:/FCIS/3rd/2nd term/SW2/EaseUp/models/Survey Model", model_path)
+        if os.path.exists(full_path):
             try:
-                model = ClinicalDepressionScreenerV14()
-                model.load_model(model_path)
+                model = ExtendedDepressionScreener()
+                model.load_model(full_path)
                 return model
             except Exception as e:
                 continue
     
-    st.error("Model not found. Please train the model first using: python V13.py")
+    st.error("Model not found. Please train the model first.")
     return None
 
-model = load_model()
-
-# =========================
-# SESSION STATE - ALL STATE MANAGED BY UI ONLY
-# =========================
-def init_session_state():
-    """Initialize session state - UI only, no logic duplication"""
-    if "user_data" not in st.session_state:
-        st.session_state.user_data = {}
-    
-    if "asked_questions" not in st.session_state:
-        st.session_state.asked_questions = set()
-    
-    if "questions_history" not in st.session_state:
-        st.session_state.questions_history = []
-    
-    if "entropy_history" not in st.session_state:
-        st.session_state.entropy_history = deque(maxlen=10)
-    
-    if "assessment_complete" not in st.session_state:
-        st.session_state.assessment_complete = False
-    
-    if "final_result" not in st.session_state:
-        st.session_state.final_result = None
-    
-    if "current_question" not in st.session_state:
-        st.session_state.current_question = None
-    
-    if "current_answer" not in st.session_state:
-        st.session_state.current_answer = None
-
-init_session_state()
-
-# =========================
-# DISPLAY HEADER
-# =========================
 def display_header():
     logo_base64 = get_logo_base64()
-    
     if logo_base64:
         st.markdown(
             f"""
@@ -347,74 +280,116 @@ def display_header():
             unsafe_allow_html=True
         )
 
+def display_scores(scores):
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        st.markdown(f"""
+        <div class="score-card">
+            <div class="score-value">{scores['depression_score']:.1f}</div>
+            <div class="score-label">Depression</div>
+            <div class="progress-bar-container">
+                <div class="progress-bar" style="width: {scores['depression_score']}%;"></div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+    
+    with col2:
+        st.markdown(f"""
+        <div class="score-card">
+            <div class="score-value">{scores['anxiety_score']:.1f}</div>
+            <div class="score-label">Anxiety</div>
+            <div class="progress-bar-container">
+                <div class="progress-bar" style="width: {scores['anxiety_score']}%;"></div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+    
+    with col3:
+        st.markdown(f"""
+        <div class="score-card">
+            <div class="score-value">{scores['stress_score']:.1f}</div>
+            <div class="score-label">Stress</div>
+            <div class="progress-bar-container">
+                <div class="progress-bar" style="width: {scores['stress_score']}%;"></div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+model = load_model()
+
+def init_session_state():
+    if "user_data" not in st.session_state:
+        st.session_state.user_data = {}
+    if "asked_questions" not in st.session_state:
+        st.session_state.asked_questions = set()
+    if "questions_history" not in st.session_state:
+        st.session_state.questions_history = []
+    if "entropy_history" not in st.session_state:
+        st.session_state.entropy_history = deque(maxlen=10)
+    if "assessment_complete" not in st.session_state:
+        st.session_state.assessment_complete = False
+    if "final_result" not in st.session_state:
+        st.session_state.final_result = None
+    if "current_question" not in st.session_state:
+        st.session_state.current_question = None
+    if "current_answer" not in st.session_state:
+        st.session_state.current_answer = None
+
+init_session_state()
 display_header()
 
-# =========================
-# CHECK IF MODEL IS LOADED
-# =========================
 if model is None:
     st.error("Model not loaded. Please ensure the model file exists.")
     st.stop()
 
-# =========================
-# MAIN FLOW - UI ONLY, ALL LOGIC IN MODEL
-# =========================
 if st.session_state.assessment_complete:
-    # Display final result - simplified version
     result = st.session_state.final_result
     
-    # Get diagnosis and recommendation
-    diagnosis = result['diagnosis']
+    scores = model.get_extended_scores(st.session_state.user_data)
     
-    # Define recommendations based on diagnosis
-    if 'Severe' in diagnosis:
-        recommendation = "SEVERE depression indicators. Professional consultation is strongly recommended."
+    st.markdown(f"""
+    <div class="result-card">
+        <h2 style="color:#64c3bf; font-size:1.8rem; margin-bottom:15px;">{result['diagnosis']}</h2>
+        <p style="color:#ccc;">Confidence: {result['confidence']:.1%}</p>
+    </div>
+    """, unsafe_allow_html=True)
+    
+    display_scores(scores)
+    
+    risk_level = scores['severity_level']
+    if risk_level == "Severe":
+        recommendation = "Severe symptoms detected. Professional consultation is strongly recommended."
         alert_class = "safety-alert"
-    elif 'Mild' in diagnosis:
+    elif risk_level == "Mild":
         recommendation = "Mild symptoms detected. Consider self-care, stress management, and monitoring."
-        alert_class = "safety-alert"
-    elif 'Uncertain' in diagnosis:
-        recommendation = "Uncertain prediction. Please consider consulting a professional."
         alert_class = "safety-alert"
     else:
         recommendation = "Your mental state appears healthy. Maintain good habits and regular self-care."
         alert_class = "safety-alert"
     
-    # Display diagnosis only
-    st.markdown(
-        f"""
-        <div class="result-card">
-            <h2 style="color:#64c3bf; font-size:2rem; margin-bottom:15px;">{diagnosis}</h2>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    st.markdown(f"""
+    <div class="{alert_class}">
+        <p style="color:#64c3bf; margin:0; font-size:16px;">{recommendation}</p>
+    </div>
+    """, unsafe_allow_html=True)
     
-    # Display recommendation
-    st.markdown(
-        f"""
-        <div class="{alert_class}">
-            <p style="color:#64c3bf; margin:0; font-size:16px;">{recommendation}</p>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    if scores['interpretation']['recommendations']:
+        with st.expander("View Detailed Recommendations"):
+            for rec in scores['interpretation']['recommendations']:
+                st.write(f"• {rec}")
     
-    # Restart button
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("<div class='restart-button'>", unsafe_allow_html=True)
         if st.button("Start Over", use_container_width=True):
-            # Clear all session state
             for key in list(st.session_state.keys()):
                 del st.session_state[key]
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
 
 else:
-    # Check if we need to run a step
     if st.session_state.current_question is None:
-        # Run one step using the model
         step_result = model.run_step(
             st.session_state.user_data,
             st.session_state.asked_questions,
@@ -429,17 +404,14 @@ else:
         else:
             st.session_state.current_question = step_result['next_question']
     
-    # Display current question
     current_q = st.session_state.current_question
     q_text = model.questions_mapping.get(current_q, current_q)
     
     st.markdown(f'<div class="question">{q_text}</div>', unsafe_allow_html=True)
     
-    # Safety warning for sensitive questions
     if current_q in model.safety_questions:
         st.markdown("<div class='warning-text'>This question helps us ensure your safety.</div>", unsafe_allow_html=True)
     
-    # Answer buttons
     labels = ["Never", "Rarely", "Sometimes", "Often", "Always"]
     cols = st.columns(5)
     
@@ -450,7 +422,6 @@ else:
     
     st.markdown("<br>", unsafe_allow_html=True)
     
-    # Next button
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("<div class='next-button'>", unsafe_allow_html=True)
@@ -458,7 +429,6 @@ else:
             if st.session_state.current_answer is None:
                 st.warning("Please select an answer")
             else:
-                # Update state using model
                 st.session_state.user_data = model.update_state(
                     st.session_state.user_data,
                     current_q,
@@ -471,22 +441,18 @@ else:
                     'a_text': model.answer_options.get(st.session_state.current_answer, "Unknown")
                 })
                 
-                # Check safety
                 risk, factors = model.check_safety(st.session_state.user_data)
                 if risk >= 3:
-                    # Crisis detected - force completion
                     result = model.get_prediction(st.session_state.user_data)
                     st.session_state.assessment_complete = True
                     st.session_state.final_result = result
                     st.rerun()
                 
-                # Reset for next question
                 st.session_state.current_answer = None
                 st.session_state.current_question = None
                 st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
     
-    # Show progress (questions answered) - simplified
     questions_count = len(st.session_state.questions_history)
     if questions_count > 0:
         st.caption(f"Question {questions_count + 1} of up to 8")

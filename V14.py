@@ -105,7 +105,6 @@ class ClinicalDepressionScreenerV14:
             'Afraid_Something_Awful'
         ]
         
-        # Shuffle questions initially for diversity and randomness
         self.assessment_questions = self.indirect_questions.copy()
         random.shuffle(self.assessment_questions)
         
@@ -167,14 +166,12 @@ class ClinicalDepressionScreenerV14:
         }
     
     def get_question_domain(self, question: str) -> str:
-        """Get the psychological domain of a question"""
         for domain, questions in self.question_domains.items():
             if question in questions:
                 return domain
         return 'other'
     
     def _get_cache_key(self, user_data: Dict) -> str:
-        """Generate deterministic cache key from user data"""
         clean_data = {}
         for k, v in sorted(user_data.items()):
             if isinstance(v, (np.integer, np.floating)):
@@ -184,7 +181,6 @@ class ClinicalDepressionScreenerV14:
         return hashlib.md5(str(clean_data).encode()).hexdigest()
     
     def engineer_features(self, df):
-        """Feature engineering for depression screening - with proper NaN handling"""
         df = df.copy()
         
         anxiety_cols = [
@@ -233,14 +229,12 @@ class ClinicalDepressionScreenerV14:
         df['Anxiety_Stress_Interaction'] = df['Anxiety_Mean'].fillna(0) * df['Stress_Mean'].fillna(0)
         df['Stress_Performance_Gap'] = df['Stress_Mean'].fillna(0) - df['Performance_Mean'].fillna(0)
     
-        # Fill NaN with median instead of 0 for better statistical properties
         for col in df.select_dtypes(include=['number']).columns:
             df[col] = df[col].fillna(df[col].median())
     
         return df
     
     def prepare_data(self):
-        """Prepare data for training"""
         df = self.df.copy()
         all_question_cols = self.indirect_questions + self.safety_questions
         for col in all_question_cols:
@@ -294,7 +288,6 @@ class ClinicalDepressionScreenerV14:
         return X, y
     
     def train(self, test_size=0.2, random_state=42):
-        """Train the ensemble model with proper pipeline (no data leakage)"""
         X, y = self.prepare_data()
         if len(np.unique(y)) < 2:
             print("ERROR: Target has only one unique value!")
@@ -316,7 +309,6 @@ class ClinicalDepressionScreenerV14:
 
         print("\nTraining models with proper pipeline (Scaler -> SMOTE)...")
         
-        # Create individual pipelines with correct order: Scale first, then SMOTE
         models = {}
         
         print("\nTraining LightGBM...")
@@ -366,23 +358,19 @@ class ClinicalDepressionScreenerV14:
 
         print("\nCreating Voting Ensemble...")
         if len(models) > 1:
-            # Extract base classifiers from pipelines for voting
             estimators = []
             for name, pipeline in models.items():
-                # Get the classifier from the pipeline (last step)
                 classifier = pipeline.named_steps[list(pipeline.named_steps.keys())[-1]]
                 estimators.append((name, classifier))
             
             voting_clf = VotingClassifier(estimators=estimators, voting='soft')
             
-            # Train voting classifier with proper preprocessing
             scaler = StandardScaler()
             X_train_scaled = scaler.fit_transform(X_train)
             smote_tomek = SMOTETomek(random_state=random_state)
             X_train_resampled, y_train_resampled = smote_tomek.fit_resample(X_train_scaled, y_train_enc)
             voting_clf.fit(X_train_resampled, y_train_resampled)
             
-            # Create final pipeline
             self.pipeline = ImbPipeline([
                 ('scaler', scaler),
                 ('smote_tomek', smote_tomek),
@@ -395,27 +383,22 @@ class ClinicalDepressionScreenerV14:
     
         print("\nCalibrating model...")
         try:
-            # Proper calibration: train calibrator on separate data
             if hasattr(self.pipeline, 'named_steps'):
                 base_clf = self.pipeline.named_steps[list(self.pipeline.named_steps.keys())[-1]]
             else:
                 base_clf = self.pipeline
             
-            # Split training data for calibration
             X_train_cal, X_val_cal, y_train_cal, y_val_cal = train_test_split(
                 X_train, y_train_enc, test_size=0.2, random_state=random_state, stratify=y_train_enc)
             
-            # Preprocess calibration data
             scaler = StandardScaler()
             X_train_scaled = scaler.fit_transform(X_train_cal)
             smote_tomek = SMOTETomek(random_state=random_state)
             X_train_resampled, y_train_resampled = smote_tomek.fit_resample(X_train_scaled, y_train_cal)
             
-            # Train calibrator
             calibrated_clf = CalibratedClassifierCV(base_clf, method='sigmoid', cv=3)
             calibrated_clf.fit(X_train_resampled, y_train_resampled)
             
-            # Create final calibrated pipeline
             self.pipeline = ImbPipeline([
                 ('scaler', scaler),
                 ('smote_tomek', smote_tomek),
@@ -425,9 +408,7 @@ class ClinicalDepressionScreenerV14:
         except Exception as e:
             print(f"Calibration failed: {e}")
 
-        # Proper evaluation (NO SMOTE on test set)
         try:
-            # Apply only scaling to test set (NO SMOTE)
             X_test_scaled = self.pipeline.named_steps['scaler'].transform(X_test)
             y_pred = self.pipeline.named_steps['calibrated'].predict(X_test_scaled)
             
@@ -456,7 +437,6 @@ class ClinicalDepressionScreenerV14:
             f1 = 0.0
             bal_acc = 0.0
 
-        # Extract feature importance from Random Forest if available
         if 'rf' in models:
             rf_pipeline = models['rf']
             rf_model = rf_pipeline.named_steps['rf']
@@ -486,13 +466,11 @@ class ClinicalDepressionScreenerV14:
         return self
     
     def calculate_normalized_entropy(self, proba: np.ndarray) -> float:
-        """Calculate normalized entropy consistently"""
         entropy = -np.sum(proba * np.log2(proba + 1e-10))
         max_entropy = np.log2(len(proba))
         return entropy / max_entropy if max_entropy > 0 else 0
     
     def deterministic_imputation(self, question: str) -> float:
-        """Deterministic imputation using median (more robust than mode)"""
         if hasattr(self, 'feature_medians') and question in self.feature_medians:
             return float(self.feature_medians[question])
         
@@ -502,7 +480,6 @@ class ClinicalDepressionScreenerV14:
         return 2.0
     
     def predict_proba(self, user_data: Dict) -> np.ndarray:
-        """Predict class probabilities with caching"""
         try:
             cache_key = self._get_cache_key(user_data)
             if cache_key in self._prediction_cache:
@@ -529,7 +506,6 @@ class ClinicalDepressionScreenerV14:
 
             X = X_df[self.feature_names]
             
-            # Apply pipeline preprocessing (scaling only, no SMOTE in inference)
             if hasattr(self.pipeline, 'named_steps'):
                 X_scaled = self.pipeline.named_steps['scaler'].transform(X)
                 proba = self.pipeline.named_steps['calibrated'].predict_proba(X_scaled)[0]
@@ -544,10 +520,6 @@ class ClinicalDepressionScreenerV14:
             return np.ones(len(self.class_names)) / len(self.class_names)
     
     def get_prediction(self, user_data: Dict) -> Dict:
-        """
-        Main prediction API for UI
-        Returns complete prediction result
-        """
         try:
             proba = self.predict_proba(user_data)
             pred_idx = int(np.argmax(proba))
@@ -599,7 +571,6 @@ class ClinicalDepressionScreenerV14:
             }
     
     def get_real_distribution(self, question: str) -> Dict[int, float]:
-        """Get real answer distribution from training data"""
         try:
             if question in self.value_distributions:
                 return self.value_distributions[question]
@@ -627,7 +598,6 @@ class ClinicalDepressionScreenerV14:
             return {0: 0.2, 1: 0.2, 2: 0.2, 3: 0.2, 4: 0.2}
     
     def calculate_information_gain(self, question: str, user_data: Dict) -> float:
-        """Calculate expected information gain for a question"""
         try:
             cache_key = f"ig_{question}_{self._get_cache_key(user_data)}"
             if cache_key in self._ig_cache:
@@ -664,18 +634,11 @@ class ClinicalDepressionScreenerV14:
             return 0.0
     
     def get_next_question(self, user_data: Dict, asked_questions: set) -> Optional[str]:
-        """
-        Get next question with diversity and exploration.
-        Uses top-k sampling to balance between information gain and diversity.
-        Safety question appears at question 4 (after 3 questions answered).
-        """
         try:
-            # Safety questions - show after 3 questions (at question number 4)
             for q in self.safety_questions:
                 if q not in asked_questions and len(asked_questions) >= 3:
                     return q
             
-            # Track which domains have been covered
             covered_domains = set()
             for q in asked_questions:
                 domain = self.get_question_domain(q)
@@ -686,45 +649,31 @@ class ClinicalDepressionScreenerV14:
                 if q in asked_questions:
                     continue
                 
-                # Calculate information gain
                 ig = self.calculate_information_gain(q, user_data)
-                
-                # Calculate domain diversity boost (prioritize uncovered domains)
                 q_domain = self.get_question_domain(q)
                 domain_boost = 0.3 if q_domain not in covered_domains else 0.0
-                
-                # Final score = IG + domain_boost
                 score = ig + domain_boost
-                
                 candidates.append((q, score))
             
             if not candidates:
                 return None
             
-            # Sort by score
             candidates.sort(key=lambda x: x[1], reverse=True)
-            
-            # Take top K candidates (K = 3 for diversity)
             top_k = min(3, len(candidates))
             top_candidates = candidates[:top_k]
             
-            # Calculate weights based on scores (higher score = higher weight)
             weights = []
             for _, score in top_candidates:
-                # Ensure positive weights, add small epsilon to avoid zero
                 weight = max(0.1, score + 0.1)
                 weights.append(weight)
             
-            # Normalize weights
             total = sum(weights)
             if total > 0:
                 probs = [w / total for w in weights]
             else:
                 probs = [1.0 / len(top_candidates)] * len(top_candidates)
             
-            # Select randomly from top candidates
             selected_idx = random.choices(range(len(top_candidates)), weights=probs, k=1)[0]
-            
             return top_candidates[selected_idx][0]
     
         except Exception as e:
@@ -732,16 +681,11 @@ class ClinicalDepressionScreenerV14:
             return None
     
     def update_state(self, user_data: Dict, question: str, answer: int) -> Dict:
-        """Update user data with new answer"""
         updated_data = user_data.copy()
         updated_data[question] = answer
         return updated_data
     
     def should_stop(self, user_data: Dict, questions_history: List, entropy_history: deque) -> Tuple[bool, Dict]:
-        """
-        Determine if assessment should stop
-        Returns (should_stop, result_dict)
-        """
         try:
             MAX_QUESTIONS = 8
             
@@ -780,10 +724,6 @@ class ClinicalDepressionScreenerV14:
             return False, None
     
     def run_step(self, user_data: Dict, asked_questions: set, questions_history: List, entropy_history: deque) -> Dict:
-        """
-        Main orchestration API for UI
-        Returns either next question or final result
-        """
         should_stop, result = self.should_stop(user_data, questions_history, entropy_history)
         
         if should_stop:
@@ -809,7 +749,6 @@ class ClinicalDepressionScreenerV14:
         }
     
     def get_local_crisis_resources(self) -> Dict[str, str]:
-        """Get local crisis resources"""
         return {
             "Egyptian General Secretariat of Mental Health": "08008880700",
             "Hotline from mobile": "0220816831",
@@ -817,7 +756,6 @@ class ClinicalDepressionScreenerV14:
         }
     
     def check_safety(self, answers: Dict) -> Tuple[int, List[str]]:
-        """Check for safety concerns"""
         try:
             risk = 0
             factors = []
@@ -839,7 +777,6 @@ class ClinicalDepressionScreenerV14:
             return 0, []
     
     def save_model(self, path: str = 'models/') -> Optional[str]:
-        """Save the trained model"""
         try:
             if not os.path.exists(path):
                 os.makedirs(path)
@@ -847,7 +784,6 @@ class ClinicalDepressionScreenerV14:
             suffix = "ordinal" if self.use_ordinal else "multiclass"
             model_path = f"{path}/depression_v14_{suffix}_{self.mode}.joblib"
             
-            # Remove old model if exists
             if os.path.exists(model_path):
                 os.remove(model_path)
                 print(f"Removed old model: {model_path}")
@@ -891,7 +827,6 @@ class ClinicalDepressionScreenerV14:
             return None
     
     def load_model(self, path: str):
-        """Load a trained model"""
         print(f"Loading model: {path}")
         data = joblib.load(path)
         
@@ -927,11 +862,215 @@ class ClinicalDepressionScreenerV14:
         return self
 
 
-def train_and_save_model(data_path='Merged_Surveyyy.csv', mode='clinical'):
-    """
-    Train and save the model
-    Can be called programmatically or via command line
-    """
+class ExtendedDepressionScreener(ClinicalDepressionScreenerV14):
+    
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        
+        self.anxiety_cols = [
+            'Anxious_On_Edge',
+            'Unable_Stop_Worrying',
+            'Trouble_Relaxing',
+            'Easily_Annoyed',
+            'Worry_Too_Much',
+            'Restless_Cannot_Sit',
+            'Afraid_Something_Awful'
+        ]
+        
+        self.stress_cols = [
+            'Upset_Academic_Issues',
+            'Unable_Control_Academic',
+            'Cannot_Cope_Academic_Tasks',
+            'Academic_Difficulties_Piling',
+            'Angered_Bad_Performance'
+        ]
+        
+        self.anxiety_weights = {
+            'Afraid_Something_Awful': 1.5,
+            'Unable_Stop_Worrying': 1.3,
+            'Anxious_On_Edge': 1.2,
+            'Restless_Cannot_Sit': 1.1,
+            'Trouble_Relaxing': 1.0,
+            'Worry_Too_Much': 1.0,
+            'Easily_Annoyed': 0.9
+        }
+        
+        self.stress_weights = {
+            'Cannot_Cope_Academic_Tasks': 1.4,
+            'Upset_Academic_Issues': 1.3,
+            'Academic_Difficulties_Piling': 1.2,
+            'Unable_Control_Academic': 1.1,
+            'Angered_Bad_Performance': 0.9
+        }
+    
+    def get_extended_scores(self, user_data: Dict) -> Dict:
+        prediction_result = self.get_prediction(user_data)
+        proba = self.predict_proba(user_data)
+        
+        if self.use_ordinal:
+            inv_ordinal = {v: k for k, v in self.ordinal_map.items()}
+            class_weights = {'Not Depressed': 0, 'Mild': 50, 'Severe': 100}
+            weighted_score = 0
+            for i, p in enumerate(proba):
+                label = inv_ordinal.get(i, 'Not Depressed')
+                weighted_score += p * class_weights.get(label, 0)
+            model_depression_score = weighted_score
+        else:
+            max_proba = float(np.max(proba))
+            model_depression_score = max_proba * 100
+        
+        anxiety_values = []
+        for col in self.anxiety_cols:
+            value = user_data.get(col)
+            if value is not None:
+                anxiety_values.append(value)
+        
+        if anxiety_values:
+            if len(anxiety_values) >= 3:
+                weighted_sum = 0
+                total_weight = 0
+                for col in self.anxiety_cols:
+                    value = user_data.get(col)
+                    if value is not None:
+                        weight = self.anxiety_weights.get(col, 1.0)
+                        weighted_sum += value * weight
+                        total_weight += weight
+                anxiety_raw = weighted_sum / total_weight if total_weight > 0 else np.mean(anxiety_values)
+            else:
+                anxiety_raw = np.mean(anxiety_values)
+            anxiety_score = (anxiety_raw / 4) * 100
+        else:
+            anxiety_score = 50
+        
+        stress_values = []
+        for col in self.stress_cols:
+            value = user_data.get(col)
+            if value is not None:
+                stress_values.append(value)
+        
+        if stress_values:
+            if len(stress_values) >= 3:
+                weighted_sum = 0
+                total_weight = 0
+                for col in self.stress_cols:
+                    value = user_data.get(col)
+                    if value is not None:
+                        weight = self.stress_weights.get(col, 1.0)
+                        weighted_sum += value * weight
+                        total_weight += weight
+                stress_raw = weighted_sum / total_weight if total_weight > 0 else np.mean(stress_values)
+            else:
+                stress_raw = np.mean(stress_values)
+            stress_score = (stress_raw / 4) * 100
+        else:
+            stress_score = 50
+        
+        # Depression score = average of anxiety and stress (logical from symptoms)
+        depression_score = (anxiety_score + stress_score) / 2
+        
+        anxiety_stress_gap = anxiety_score - stress_score
+        overall_risk = (depression_score * 0.4) + (anxiety_score * 0.35) + (stress_score * 0.25)
+        
+        if overall_risk >= 70:
+            severity_level = "Severe"
+        elif overall_risk >= 40:
+            severity_level = "Mild"
+        else:
+            severity_level = "Minimal"
+        
+        interpretation = self._get_score_interpretation(depression_score, anxiety_score, stress_score)
+        
+        return {
+            'depression_score': round(depression_score, 1),
+            'anxiety_score': round(anxiety_score, 1),
+            'stress_score': round(stress_score, 1),
+            'anxiety_stress_gap': round(anxiety_stress_gap, 1),
+            'overall_risk_score': round(overall_risk, 1),
+            'severity_level': severity_level,
+            'diagnosis': prediction_result['diagnosis'],
+            'confidence': prediction_result['confidence'],
+            'uncertain': prediction_result.get('uncertain', False),
+            'interpretation': interpretation,
+            'class_probabilities': prediction_result.get('probabilities', [])
+        }
+    
+    def _get_score_interpretation(self, depression: float, anxiety: float, stress: float) -> Dict:
+        scores = {'depression': depression, 'anxiety': anxiety, 'stress': stress}
+        primary_concern = max(scores, key=scores.get)
+        
+        if depression >= 70:
+            summary = "Severe depressive symptoms detected. Immediate professional consultation strongly recommended."
+        elif depression >= 40:
+            summary = "Moderate depressive symptoms present. Consider speaking with a mental health professional."
+        elif anxiety >= 70:
+            summary = "High anxiety levels detected. Professional support may be beneficial."
+        elif stress >= 70:
+            summary = "High stress levels detected. Stress management techniques are recommended."
+        elif depression >= 20 or anxiety >= 20 or stress >= 20:
+            summary = "Mild symptoms detected. Self-care and monitoring suggested."
+        else:
+            summary = "No significant symptoms detected. Maintain healthy habits."
+        
+        recommendations = []
+        if anxiety > depression and anxiety > 30:
+            recommendations.append("Consider anxiety management techniques: deep breathing, meditation, or grounding exercises.")
+        if stress > depression and stress > 30:
+            recommendations.append("Academic stress detected. Consider time management and study-life balance strategies.")
+        if depression > 50:
+            recommendations.append("Professional mental health support is recommended.")
+        if anxiety - stress > 20:
+            recommendations.append("Anxiety is significantly higher than stress - may indicate generalized anxiety tendency.")
+        
+        return {
+            'summary': summary,
+            'primary_concern': primary_concern,
+            'recommendations': recommendations,
+            'level': 'high' if max(depression, anxiety, stress) >= 70 else 'medium' if max(depression, anxiety, stress) >= 40 else 'low'
+        }
+    
+    def get_detailed_report(self, user_data: Dict) -> str:
+        scores = self.get_extended_scores(user_data)
+        
+        report = f"""
+MENTAL HEALTH ASSESSMENT REPORT
+================================
+
+PRIMARY SCORES (0-100 scale, higher = more severe)
+--------------------------------------------------
+Depression Score: {scores['depression_score']:.1f} / 100
+Anxiety Score: {scores['anxiety_score']:.1f} / 100
+Stress Score: {scores['stress_score']:.1f} / 100
+
+DERIVED METRICS
+---------------
+Anxiety-Stress Gap: {scores['anxiety_stress_gap']:.1f} points
+Overall Risk: {scores['overall_risk_score']:.1f} / 100
+Severity Level: {scores['severity_level']}
+
+MODEL PREDICTION
+----------------
+Diagnosis: {scores['diagnosis']}
+Confidence: {scores['confidence']:.1%}
+Uncertain: {'Yes' if scores['uncertain'] else 'No'}
+
+INTERPRETATION
+--------------
+{scores['interpretation']['summary']}
+
+Primary concern: {scores['interpretation']['primary_concern'].upper()}
+
+Recommendations:
+"""
+        for i, rec in enumerate(scores['interpretation']['recommendations'], 1):
+            report += f"{i}. {rec}\n"
+        
+        report += """
+WARNING: This is NOT a clinical diagnosis. For medical advice, please consult a qualified mental health professional.
+"""
+        return report
+
+
+def train_and_save_model(data_path='assets/Data/Merged_Surveyyy.csv', mode='clinical'):
     print("=" * 80)
     print("CLINICAL DEPRESSION SCREENER V14.0 - TRAINING MODE")
     print("=" * 80)
